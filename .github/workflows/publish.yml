@@ -1,0 +1,36 @@
+name: Publish to PyPI
+
+# To release: set `version` in python/Cargo.toml, merge, and tag that commit: 0.1.0 is v0.1.0.
+# Needs PyPI to know this workflow as a Trusted Publisher of `farser`: repository VectifyAI/Farser,
+# workflow publish.yml, environment pypi. There is no token.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  wheels:
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: wheels
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Check that there are five wheels of the version tagged
+        run: |
+          ls dist
+          test "$(ls dist | wc -l)" = 5
+          test "$(ls dist/farser-"${GITHUB_REF_NAME#v}"-*.whl | wc -l)" = 5
+      - uses: pypa/gh-action-pypi-publish@cef221092ed1bacb1cc03d23a2d87d1d172e277b # v1.14.0
+        with:
+          attestations: false # they would be public, and this repository is not yet

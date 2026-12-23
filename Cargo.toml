@@ -1,0 +1,86 @@
+[package]
+name = "farser"
+version = "0.1.0"
+edition = "2021"
+# Oldest compiler the crate builds on (slice::as_chunks). Independent of the
+# 1.98 pin in rust-toolchain.toml, which is what we develop and release with.
+rust-version = "1.88"
+autobins = false
+authors = ["VectifyAI", "Firecrawl Team"]
+description = "A fast PDF parser for search, written in Rust."
+license = "MIT"
+repository = "https://github.com/VectifyAI/Farser"
+readme = "README.md"
+# tests/fixtures stays out of the package. external/bcmaps ships in it: tounicode.rs
+# embeds those CMaps, so a built binary needs no source on disk.
+include = [
+    "/src/**",
+    "/external/bcmaps/**",
+    "/README.md",
+    "/LICENSE",
+]
+
+[lib]
+name = "farser"
+crate-type = ["lib"]
+
+[dependencies]
+# Error handling
+thiserror = "2.0"
+
+# Logging
+log = "0.4"
+
+# Built-in CMaps, embedded in the binary.
+include_dir = "0.7"
+unicode-normalization = "0.1"
+# Unicode Bidirectional Algorithm: resolved levels for reading right-to-left
+# lines back out of their display order.
+unicode-bidi = "0.3"
+
+# TrueType font parsing (for Identity-H CID font cmap extraction)
+ttf-parser = "0.25"
+
+lopdf = { version = "0.45.0", features = ["rayon"] }
+rayon = "1.10"
+
+# Optional native page rendering for OCR pipelines. PDFium is loaded at
+# runtime, so enabling this feature does not link or download a native library.
+firecrawl-pdfium = { version = "0.1.0", optional = true }
+# Small support crates used only by the opt-in model cache. Model files remain
+# external and are never embedded in Farser artifacts.
+dirs = { version = "6.0", optional = true }
+fs2 = { version = "0.4", optional = true }
+sha2 = { version = "0.11", optional = true }
+# Optional CPU OCR backend. Models and ONNX Runtime stay external: the latter
+# is loaded dynamically from ORT_DYLIB_PATH or the platform library search path.
+image = { version = "0.25.6", default-features = false, optional = true }
+oar-ocr = { version = "0.9.1", default-features = false, features = ["simd"], optional = true }
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["load-dynamic"], optional = true }
+# HTTPS-only streaming downloader for pinned model artifacts. Kept separate
+# from model-cache so offline and package-managed deployments avoid HTTP/TLS.
+ureq = { version = "3.4", default-features = false, features = ["rustls", "platform-verifier"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"], optional = true }
+
+[features]
+default = []
+vision = []
+model-cache = ["vision", "dep:dirs", "dep:fs2", "dep:sha2", "dep:windows-sys"]
+model-download = ["model-cache", "dep:ureq"]
+ocr-oar = ["model-cache", "dep:image", "dep:oar-ocr", "dep:ort"]
+render-pdfium = ["vision", "dep:firecrawl-pdfium"]
+# Selective OCR: PDFium rendering and PP-OCRv6 through ONNX Runtime. Opt-in, so
+# the default build has no inference or HTTP/TLS dependencies.
+ocr = ["render-pdfium", "ocr-oar", "model-download"]
+
+
+[[bin]]
+name = "pdf2text"
+path = "src/bin/pdf2text.rs"
+
+
+
+[workspace]
+members = ["python"]

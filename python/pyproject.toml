@@ -1,0 +1,42 @@
+[build-system]
+requires = ["maturin>=1.9,<2"]
+build-backend = "maturin"
+
+[project]
+name = "farser"
+description = "A fast PDF parser for search, written in Rust."
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE*"]
+dynamic = ["version"]
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Topic :: Text Processing :: Indexing",
+]
+
+[project.urls]
+Repository = "https://github.com/VectifyAI/Farser"
+
+[project.optional-dependencies]
+# The OCR runtimes, found by Farser when installed: ONNX Runtime (no Intel macOS wheels: set
+# ORT_DYLIB_PATH there) and PDFium
+ocr = [
+    "onnxruntime>=1.17; sys_platform != 'darwin' or platform_machine != 'x86_64'",
+    "pypdfium2>=4.30",
+]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.maturin]
+module-name = "farser._farser"
+features = ["pyo3/extension-module"]
+exclude = ["**/__pycache__/**"]
+
+[tool.maturin.sbom]
+rust = false # it would name paths on the machine that built it
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

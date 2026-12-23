@@ -1,0 +1,40 @@
+# Rust build artifacts
+/target/
+debug/
+*.pdb
+
+# Cargo.lock is kept: the wheels are built from it (--locked)
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Test files
+*.pdf
+!tests/fixtures/*.pdf
+
+# Build cache
+**/*.rs.bk
+
+# Local samples
+samples/
+
+# Test output
+test_output/
+.firecrawl/
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+/python/.venv/
+/python/dist/
+/python/farser/*.so
+/python/farser/*.pyd
