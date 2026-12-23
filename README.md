@@ -16,7 +16,7 @@ The purpose of parsing is to locate potentially relevant content, not to replace
 
 Farser therefore optimizes for:
 
-- **High word recall**: recover as much searchable text as possible, including text in tables, headers, footers, and image regions.
+- **High word recall**: recover as much searchable text as possible, including text in tables, headers and footers.
 - **High extraction speed**: avoid expensive structure reconstruction and use native PDF text whenever possible.
 - **Search-friendly reading order**: preserve words and phrases across complex layouts and multiple columns, without reconstructing the document's visual structure.
 - **Selective OCR**: detect missing or unreliable native text and apply OCR only where needed.
