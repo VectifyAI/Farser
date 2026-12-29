@@ -26,6 +26,7 @@ mod form_bbox_repair;
 pub(crate) mod glyph_names;
 mod mac_glyph_order;
 mod overlong_numerals;
+mod pages;
 pub mod search;
 mod structure_tree;
 mod text_quality;
@@ -40,7 +41,14 @@ pub use detector::{
     detect_pdf_type, detect_pdf_type_mem, detect_pdf_type_mem_with_config,
     detect_pdf_type_with_config, DetectionConfig, PdfType, PdfTypeResult, ScanStrategy,
 };
+pub use extractor::geometry::PageRotation;
+pub use extractor::page_box::PageBox;
+pub use glyph_names::glyph_to_char;
+pub use pages::{read_loaded_pages, read_pages, PageItems, ReadOptions};
 pub use types::{PdfRect, TextItem};
+
+/// The PDF object model that [`load_pdf`] returns and [`read_loaded_pages`] takes.
+pub use lopdf;
 
 use lopdf::Document;
 use std::collections::{BTreeMap, HashMap};
@@ -138,6 +146,12 @@ pub fn load_pdf<P: AsRef<Path>>(path: P) -> Result<(Document, u32), PdfError> {
     let buffer = read_file(path.as_ref())?;
     validate_pdf_bytes(&buffer)?;
     load_document_from_mem_with_password(&buffer, None)
+}
+
+/// [`load_pdf`] on a PDF in memory.
+pub fn load_pdf_mem(buffer: &[u8]) -> Result<(Document, u32), PdfError> {
+    validate_pdf_bytes(buffer)?;
+    load_document_from_mem_with_password(buffer, None)
 }
 
 /// [`detect_pdf`] on a document from [`load_pdf`].

@@ -378,6 +378,14 @@ pub(crate) struct TextExtractionOptions {
     /// alone — embedded font programs read for style, table-underline
     /// suppression and link annotations.
     pub(crate) lean: bool,
+    /// Return each page's runs as painted, in content-stream order: skip
+    /// the closing line merge (`merge_text_items_with_clips`) and the
+    /// subscript merge. For `read_pages`.
+    pub(crate) paint_order: bool,
+    /// End a run's box at its last painted glyph, as PDFium's char boxes
+    /// do, not past the positioning that follows its last string
+    /// (`[(IN) 562] TJ`). For `read_pages`.
+    pub(crate) painted_width: bool,
 }
 
 impl Default for TextExtractionOptions {
@@ -388,6 +396,8 @@ impl Default for TextExtractionOptions {
             bold_weight_threshold: DEFAULT_BOLD_WEIGHT_THRESHOLD,
             cmap_coverage: false,
             lean: false,
+            paint_order: false,
+            painted_width: false,
         }
     }
 }
@@ -1235,6 +1245,9 @@ pub(crate) fn extract_page_text_items_with_options(
                         // the page until the pen is past the mark again (see
                         // `PenHighWater`).
                         let mut pen_high_water = PenHighWater::new();
+                        // Where the last painted glyph's advance ends, for
+                        // `TextExtractionOptions::painted_width`.
+                        let mut paint_end_ts: Option<f32> = None;
                         // The array's last string, when it is a wide-spaced
                         // boundary string, and the sub-run text before it.
                         let mut deferred_word_gaps: Option<(String, WordGapCandidate)> = None;
@@ -1409,6 +1422,7 @@ pub(crate) fn extract_page_text_items_with_options(
                             {
                                 pen_high_water
                                     .painted(total_width_ts, is_dependent_sign(raw, font_info));
+                                paint_end_ts = Some(total_width_ts);
                             }
                             if suppress_glyph_extraction {
                                 actual_text_glyph_count += element_glyphs;
@@ -1524,10 +1538,20 @@ pub(crate) fn extract_page_text_items_with_options(
                         }
                         // Flush remaining text
                         if !is_invisible && !current_text.trim().is_empty() {
+                            let end_ts = match paint_end_ts {
+                                Some(end)
+                                    if options.painted_width
+                                        && font_info.is_some()
+                                        && end > sub_start_width_ts =>
+                                {
+                                    end
+                                }
+                                _ => total_width_ts,
+                            };
                             sub_items.push((
                                 current_text,
                                 sub_start_width_ts,
-                                total_width_ts,
+                                end_ts,
                                 current_estimate_ts,
                                 current_symbol_rewrite,
                             ));
@@ -2039,6 +2063,7 @@ pub(crate) fn extract_page_text_items_with_options(
                                         font_cmaps,
                                         &ctm,
                                         include_invisible,
+                                        options.painted_width,
                                         text_rendering_mode,
                                         text_rise,
                                         horizontal_scale,
@@ -2707,6 +2732,15 @@ pub(crate) fn extract_page_text_items_with_options(
     } else {
         Vec::new()
     };
+    if options.paint_order {
+        return Ok((
+            (items, rects, lines),
+            has_gid_fonts,
+            page_rotation,
+            skipped_invisible,
+            run_coverage,
+        ));
+    }
     let items = if page_rotation == PageRotation::Upright {
         super::merge_text_items_with_clips(items, &item_clips, visual_rtl, &replaced_text)
     } else {

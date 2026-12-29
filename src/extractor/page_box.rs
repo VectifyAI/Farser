@@ -171,6 +171,38 @@ fn find_inherited_box(doc: &Document, page_id: ObjectId, key: &[u8]) -> Option<P
     None
 }
 
+/// The page's inheritable `/Rotate` in degrees clockwise, snapped to a right
+/// angle the way renderers do: negatives fold (`-90` is 270), oversized values
+/// wrap (`450` is 90), anything else rounds to the nearest right angle. 0 when
+/// absent or unreadable.
+pub(crate) fn page_rotate_degrees(doc: &Document, page_id: ObjectId) -> u16 {
+    let mut id = page_id;
+    for _ in 0..32 {
+        let Ok(dict) = doc.get_dictionary(id) else {
+            return 0;
+        };
+        if let Ok(value) = dict.get(b"Rotate") {
+            let value = match value {
+                Object::Reference(reference) => match doc.get_object(*reference) {
+                    Ok(object) => object,
+                    Err(_) => return 0,
+                },
+                direct => direct,
+            };
+            let Some(degrees) = super::get_number(value).filter(|d| d.is_finite()) else {
+                return 0;
+            };
+            let quarter = ((degrees.rem_euclid(360.0) + 45.0) / 90.0).floor() as i64;
+            return (quarter.rem_euclid(4) * 90) as u16;
+        }
+        match dict.get(b"Parent") {
+            Ok(Object::Reference(parent)) => id = *parent,
+            _ => return 0,
+        }
+    }
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
