@@ -260,6 +260,7 @@ pub(crate) fn extract_form_xobject_text(
     font_cmaps: &FontCMaps,
     parent_ctm: &[f32; 6],
     include_invisible: bool,
+    painted_width: bool,
     inherited_render_mode: i32,
     inherited_text_rise: f32,
     inherited_horizontal_scale: f32,
@@ -276,6 +277,7 @@ pub(crate) fn extract_form_xobject_text(
         font_cmaps,
         parent_ctm,
         include_invisible,
+        painted_width,
         inherited_render_mode,
         inherited_text_rise,
         inherited_horizontal_scale,
@@ -296,6 +298,7 @@ fn extract_form_xobject_text_inner(
     font_cmaps: &FontCMaps,
     parent_ctm: &[f32; 6],
     include_invisible: bool,
+    painted_width: bool,
     inherited_render_mode: i32,
     inherited_text_rise: f32,
     inherited_horizontal_scale: f32,
@@ -579,6 +582,7 @@ fn extract_form_xobject_text_inner(
                                         font_cmaps,
                                         &ctm,
                                         include_invisible,
+                                        painted_width,
                                         text_rendering_mode,
                                         text_rise,
                                         horizontal_scale,
@@ -1087,6 +1091,9 @@ fn extract_form_xobject_text_inner(
                         // the page until the pen is past the mark again (see
                         // `PenHighWater`).
                         let mut pen_high_water = PenHighWater::new();
+                        // Where the last painted glyph's advance ends, for
+                        // `TextExtractionOptions::painted_width`.
+                        let mut paint_end_ts: Option<f32> = None;
                         // The array's last string, when it is a wide-spaced
                         // boundary string, and the sub-run text before it.
                         let mut deferred_word_gaps: Option<(String, WordGapCandidate)> = None;
@@ -1235,6 +1242,7 @@ fn extract_form_xobject_text_inner(
                             {
                                 pen_high_water
                                     .painted(total_width_ts, is_dependent_sign(raw, font_info));
+                                paint_end_ts = Some(total_width_ts);
                             }
                             if !hidden {
                                 if let Some((text, legacy_symbol_rewrite)) =
@@ -1313,10 +1321,20 @@ fn extract_form_xobject_text_inner(
                             }
                         }
                         if !hidden && !current_text.trim().is_empty() {
+                            let end_ts = match paint_end_ts {
+                                Some(end)
+                                    if painted_width
+                                        && font_info.is_some()
+                                        && end > sub_start_width_ts =>
+                                {
+                                    end
+                                }
+                                _ => total_width_ts,
+                            };
                             sub_items.push((
                                 current_text,
                                 sub_start_width_ts,
-                                total_width_ts,
+                                end_ts,
                                 current_estimate_ts,
                                 current_symbol_rewrite,
                             ));

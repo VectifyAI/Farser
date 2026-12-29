@@ -141,60 +141,23 @@ fn extract_positioned_text_impl_keeping_skipped(
         .filter(|(page_num, _)| page_filter.is_none_or(|filter| filter.contains(page_num)))
         .map(|(page_num, &page_id)| (*page_num, page_id))
         .collect();
-    // Interpreting each page's content stream is most of a document's time and
-    // depends on no other page, so native builds run the pages in parallel and
-    // keep their results in page order for the document-wide steps below.
-    // Embedded-font style flags are document-scoped: the same font program is
-    // shared across pages, so each thread parses it once, not once per page.
-    #[cfg(not(target_arch = "wasm32"))]
-    let page_results: Vec<_> = {
-        use rayon::prelude::*;
-        selected
-            .par_iter()
-            .map_init(
-                || FontStyleCache::lean(options.lean),
-                |style_cache, &(page_num, page_id)| {
-                    extract_page_text_items_with_options(
-                        doc,
-                        page_id,
-                        page_num,
-                        font_cmaps,
-                        options,
-                        style_cache,
-                        &mut FormWalkBudget::new(),
-                    )
-                },
-            )
-            .collect()
-    };
-    #[cfg(target_arch = "wasm32")]
-    let page_results: Vec<_> = {
-        let mut style_cache = FontStyleCache::lean(options.lean);
-        selected
-            .iter()
-            .map(|&(page_num, page_id)| {
-                extract_page_text_items_with_options(
-                    doc,
-                    page_id,
-                    page_num,
-                    font_cmaps,
-                    options,
-                    &mut style_cache,
-                    &mut FormWalkBudget::new(),
-                )
-            })
-            .collect()
-    };
 
-    for (&(page_num, page_id), page_result) in selected.iter().zip(page_results) {
+    for (&(page_num, page_id), page_result) in selected
+        .iter()
+        .zip(extract_pages(doc, font_cmaps, &selected, options))
+    {
         let page_num = &page_num;
-        let (
-            (mut items, mut rects, mut lines),
+        let ExtractedPage {
+            mut items,
+            mut rects,
+            mut lines,
             has_gid_fonts,
             coords_rotated,
-            _skipped_invisible,
-            mut run_coverage,
-        ) = match page_result {
+            run_coverage,
+            page_box,
+            clipped_box,
+            letterspace_threshold: threshold,
+        } = match page_result {
             Ok(extraction) => extraction,
             Err(error) if required_pages.is_some_and(|required| !required.contains(page_num)) => {
                 debug!(
@@ -211,90 +174,6 @@ fn extract_positioned_text_impl_keeping_skipped(
         if coords_rotated != geometry::PageRotation::Upright {
             page_rotations.insert(*page_num, coords_rotated);
         }
-        // Clip to the visible page box: single-page extracts and imposed
-        // spreads keep neighboring pages' content in the stream, positioned
-        // outside the CropBox. Extracting it interleaves invisible text into
-        // the page and poisons font statistics. On a turned page the box is
-        // turned the same way, so the test runs in the items' own frame.
-        let page_box = visible_page_box(doc, page_id);
-        let mut clipped_box: Option<(f32, f32, f32, f32)> = None;
-        let clip_box = page_box.map(|b| {
-            let (mut x, mut y, mut w, mut h) = (b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0);
-            coords_rotated.rotate_box(&mut x, &mut y, &mut w, &mut h);
-            (x, y, x + w, y + h)
-        });
-        if let Some((bx0, by0, bx1, by1)) = clip_box {
-            const TOL: f32 = 6.0;
-            let outside = |it: &TextItem| {
-                let cx = it.x + it.width / 2.0;
-                !(cx >= bx0 - TOL && cx <= bx1 + TOL && it.y >= by0 - TOL && it.y <= by1 + TOL)
-            };
-            // Only clip when the off-page material reads as coherent text
-            // (neighboring-page paragraphs). Curved/rotated display text
-            // leaves short glyph fragments with artifact coordinates
-            // outside the box, and those must stay.
-            let off: Vec<&TextItem> = items.iter().filter(|it| outside(it)).collect();
-            // Judge by character mass: paragraphs are dominated by long
-            // word runs even when interleaved with short math fragments,
-            // while glyph-confetti is short items through and through.
-            let total_chars: usize = off.iter().map(|it| it.text.trim().chars().count()).sum();
-            let wordy_chars: usize = off
-                .iter()
-                .map(|it| it.text.trim().chars().count())
-                .filter(|&n| n >= 4)
-                .sum();
-            // Genuine neighboring-page content is cleanly separated from
-            // on-page text. When an off-page item continues an on-page
-            // line (same baseline, near-adjacent x), the coordinates are
-            // artifacts of transforms we mis-model — don't clip those.
-            let straddles = off.iter().any(|o| {
-                items.iter().any(|i| {
-                    !outside(i) && (i.y - o.y).abs() <= 2.0 && (o.x - (i.x + i.width)).abs() <= 10.0
-                })
-            });
-            let coherent = off.len() >= 10 && wordy_chars * 2 >= total_chars.max(1) && !straddles;
-            if bx1 - bx0 >= 72.0 && by1 - by0 >= 72.0 && coherent {
-                let before = items.len();
-                items.retain(|it| !outside(it));
-                // The runs left out take their CMap coverage with them; a
-                // run without a position (see `RunCoverage`) stays.
-                run_coverage.retain(|run| match run.position {
-                    Some((x, y, width)) => {
-                        let cx = x + width / 2.0;
-                        cx >= bx0 - TOL && cx <= bx1 + TOL && y >= by0 - TOL && y <= by1 + TOL
-                    }
-                    None => true,
-                });
-                if items.len() < before {
-                    debug!(
-                        "page {}: clipped {} items outside page box ({:.0},{:.0})-({:.0},{:.0})",
-                        page_num,
-                        before - items.len(),
-                        bx0,
-                        by0,
-                        bx1,
-                        by1
-                    );
-                    // Only prune off-page geometry when off-page text
-                    // existed — same neighboring-page content.
-                    let overlaps = |x: f32, y: f32, w: f32, h: f32| {
-                        let (x0, x1) = if w < 0.0 { (x + w, x) } else { (x, x + w) };
-                        let (y0, y1) = if h < 0.0 { (y + h, y) } else { (y, y + h) };
-                        x0 < bx1 + TOL && x1 > bx0 - TOL && y0 < by1 + TOL && y1 > by0 - TOL
-                    };
-                    rects.retain(|r| overlaps(r.x, r.y, r.width, r.height));
-                    clipped_box = Some((bx0, by0, bx1, by1));
-                    lines.retain(|l| {
-                        overlaps(
-                            l.x1.min(l.x2),
-                            l.y1.min(l.y2),
-                            (l.x2 - l.x1).abs(),
-                            (l.y2 - l.y1).abs(),
-                        )
-                    });
-                }
-            }
-        }
         if has_gid_fonts {
             gid_encoded_pages.insert(*page_num);
         }
@@ -306,7 +185,6 @@ fn extract_positioned_text_impl_keeping_skipped(
                 }
             }
         }
-        let threshold = crate::text_utils::fix_letterspaced_items(&mut items);
         if threshold > 0.10 {
             page_thresholds.insert(*page_num, threshold);
         }
@@ -391,6 +269,188 @@ fn extract_positioned_text_impl_keeping_skipped(
         page_rotations,
         cmap_coverage,
     ))
+}
+
+/// One page as [`extract_pages`] leaves it: its content stream's items,
+/// rects and lines in raw user space (turned by `coords_rotated`), clipped to
+/// the visible page box when off-page text reads as a neighbouring page, and
+/// with letter-spaced runs repaired.
+pub(crate) struct ExtractedPage {
+    pub(crate) items: Vec<TextItem>,
+    pub(crate) rects: Vec<crate::types::PdfRect>,
+    pub(crate) lines: Vec<crate::types::PdfLine>,
+    pub(crate) has_gid_fonts: bool,
+    pub(crate) coords_rotated: geometry::PageRotation,
+    pub(crate) run_coverage: Vec<RunCoverage>,
+    /// The visible page box, in raw user space and not turned.
+    pub(crate) page_box: Option<PageBox>,
+    /// The (turned) box the page's items were clipped to, if they were.
+    pub(crate) clipped_box: Option<(f32, f32, f32, f32)>,
+    /// `fix_letterspaced_items`' adaptive join threshold for the page.
+    pub(crate) letterspace_threshold: f32,
+}
+
+/// The per-page half of the positioned-text extraction, which `read_pages`
+/// calls too: every page in `selected` interpreted, then clipped to its
+/// visible box and letter-spacing repaired. Results are in `selected` order.
+pub(crate) fn extract_pages(
+    doc: &Document,
+    font_cmaps: &FontCMaps,
+    selected: &[(u32, ObjectId)],
+    options: TextExtractionOptions,
+) -> Vec<Result<ExtractedPage, PdfError>> {
+    // Interpreting each page's content stream is most of a document's time and
+    // depends on no other page, so native builds run the pages in parallel and
+    // keep their results in page order for the document-wide steps.
+    // Embedded-font style flags are document-scoped: the same font program is
+    // shared across pages, so each thread parses it once, not once per page.
+    let one_page = |style_cache: &mut FontStyleCache, &(page_num, page_id): &(u32, ObjectId)| {
+        extract_page_text_items_with_options(
+            doc,
+            page_id,
+            page_num,
+            font_cmaps,
+            options,
+            style_cache,
+            &mut FormWalkBudget::new(),
+        )
+        .map(|extraction| finish_page(doc, page_num, page_id, extraction))
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        selected
+            .par_iter()
+            .map_init(|| FontStyleCache::lean(options.lean), one_page)
+            .collect()
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let mut style_cache = FontStyleCache::lean(options.lean);
+        selected
+            .iter()
+            .map(|page| one_page(&mut style_cache, page))
+            .collect()
+    }
+}
+
+type PageResult = (
+    PageExtraction,
+    bool,
+    geometry::PageRotation,
+    bool,
+    Vec<RunCoverage>,
+);
+
+fn finish_page(
+    doc: &Document,
+    page_num: u32,
+    page_id: ObjectId,
+    extraction: PageResult,
+) -> ExtractedPage {
+    let (
+        (mut items, mut rects, mut lines),
+        has_gid_fonts,
+        coords_rotated,
+        _skipped_invisible,
+        mut run_coverage,
+    ) = extraction;
+    // Clip to the visible page box: single-page extracts and imposed
+    // spreads keep neighboring pages' content in the stream, positioned
+    // outside the CropBox. Extracting it interleaves invisible text into
+    // the page and poisons font statistics. On a turned page the box is
+    // turned the same way, so the test runs in the items' own frame.
+    let page_box = visible_page_box(doc, page_id);
+    let mut clipped_box: Option<(f32, f32, f32, f32)> = None;
+    let clip_box = page_box.map(|b| {
+        let (mut x, mut y, mut w, mut h) = (b.x0, b.y0, b.x1 - b.x0, b.y1 - b.y0);
+        coords_rotated.rotate_box(&mut x, &mut y, &mut w, &mut h);
+        (x, y, x + w, y + h)
+    });
+    if let Some((bx0, by0, bx1, by1)) = clip_box {
+        const TOL: f32 = 6.0;
+        let outside = |it: &TextItem| {
+            let cx = it.x + it.width / 2.0;
+            !(cx >= bx0 - TOL && cx <= bx1 + TOL && it.y >= by0 - TOL && it.y <= by1 + TOL)
+        };
+        // Only clip when the off-page material reads as coherent text
+        // (neighboring-page paragraphs). Curved/rotated display text
+        // leaves short glyph fragments with artifact coordinates
+        // outside the box, and those must stay.
+        let off: Vec<&TextItem> = items.iter().filter(|it| outside(it)).collect();
+        // Judge by character mass: paragraphs are dominated by long
+        // word runs even when interleaved with short math fragments,
+        // while glyph-confetti is short items through and through.
+        let total_chars: usize = off.iter().map(|it| it.text.trim().chars().count()).sum();
+        let wordy_chars: usize = off
+            .iter()
+            .map(|it| it.text.trim().chars().count())
+            .filter(|&n| n >= 4)
+            .sum();
+        // Genuine neighboring-page content is cleanly separated from
+        // on-page text. When an off-page item continues an on-page
+        // line (same baseline, near-adjacent x), the coordinates are
+        // artifacts of transforms we mis-model — don't clip those.
+        let straddles = off.iter().any(|o| {
+            items.iter().any(|i| {
+                !outside(i) && (i.y - o.y).abs() <= 2.0 && (o.x - (i.x + i.width)).abs() <= 10.0
+            })
+        });
+        let coherent = off.len() >= 10 && wordy_chars * 2 >= total_chars.max(1) && !straddles;
+        if bx1 - bx0 >= 72.0 && by1 - by0 >= 72.0 && coherent {
+            let before = items.len();
+            items.retain(|it| !outside(it));
+            // The runs left out take their CMap coverage with them; a
+            // run without a position (see `RunCoverage`) stays.
+            run_coverage.retain(|run| match run.position {
+                Some((x, y, width)) => {
+                    let cx = x + width / 2.0;
+                    cx >= bx0 - TOL && cx <= bx1 + TOL && y >= by0 - TOL && y <= by1 + TOL
+                }
+                None => true,
+            });
+            if items.len() < before {
+                debug!(
+                    "page {}: clipped {} items outside page box ({:.0},{:.0})-({:.0},{:.0})",
+                    page_num,
+                    before - items.len(),
+                    bx0,
+                    by0,
+                    bx1,
+                    by1
+                );
+                // Only prune off-page geometry when off-page text
+                // existed — same neighboring-page content.
+                let overlaps = |x: f32, y: f32, w: f32, h: f32| {
+                    let (x0, x1) = if w < 0.0 { (x + w, x) } else { (x, x + w) };
+                    let (y0, y1) = if h < 0.0 { (y + h, y) } else { (y, y + h) };
+                    x0 < bx1 + TOL && x1 > bx0 - TOL && y0 < by1 + TOL && y1 > by0 - TOL
+                };
+                rects.retain(|r| overlaps(r.x, r.y, r.width, r.height));
+                clipped_box = Some((bx0, by0, bx1, by1));
+                lines.retain(|l| {
+                    overlaps(
+                        l.x1.min(l.x2),
+                        l.y1.min(l.y2),
+                        (l.x2 - l.x1).abs(),
+                        (l.y2 - l.y1).abs(),
+                    )
+                });
+            }
+        }
+    }
+    let letterspace_threshold = crate::text_utils::fix_letterspaced_items(&mut items);
+    ExtractedPage {
+        items,
+        rects,
+        lines,
+        has_gid_fonts,
+        coords_rotated,
+        run_coverage,
+        page_box,
+        clipped_box,
+        letterspace_threshold,
+    }
 }
 
 /// The document's AcroForm field values on the pages of `page_filter`.
