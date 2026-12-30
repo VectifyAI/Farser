@@ -137,6 +137,71 @@ pub(crate) fn shown_glyph_count(raw: Option<&[u8]>, font: Option<&FontWidthInfo>
     raw.map_or(0, |bytes| bytes.len().div_ceil(code_size))
 }
 
+/// With `TextExtractionOptions::painted_width`, where a shown string's
+/// painted glyphs start and end, in unscaled text-space units from the
+/// string's origin. The spaces it starts and ends with, as its decoded
+/// `text` counts them, paint nothing: they stay out with the `Tc` and `Tw`
+/// they carry. `None` without the option, for a string of nothing but
+/// spaces, and for a font without width metrics, whose box is an estimate.
+pub(crate) fn painted_span_ts(
+    painted_width: bool,
+    raw: Option<&[u8]>,
+    text: &str,
+    font: Option<&FontWidthInfo>,
+    font_size: f32,
+    char_spacing: f32,
+    word_spacing: f32,
+) -> Option<(f32, f32)> {
+    let (true, Some(bytes), Some(font)) = (painted_width, raw, font) else {
+        return None;
+    };
+    if text.trim().is_empty() {
+        return None;
+    }
+    let code_size = if font.is_cid { 2 } else { 1 };
+    let codes = |spaces: usize| (spaces * code_size).min(bytes.len());
+    let leading = codes(text.chars().take_while(|c| c.is_whitespace()).count());
+    let trailing = codes(text.chars().rev().take_while(|c| c.is_whitespace()).count());
+    let width =
+        |shown: &[u8]| compute_string_width_ts(shown, font, font_size, char_spacing, word_spacing);
+    Some((
+        width(&bytes[..leading]),
+        width(&bytes[..bytes.len() - trailing]),
+    ))
+}
+
+/// Where a `TJ` sub-run's box starts and ends, in unscaled text-space units
+/// from the array's origin: at its first and last painted glyphs (`paint_ts`)
+/// when `painted` (`TextExtractionOptions::painted_width` and a font with
+/// width metrics), otherwise where the pen was at its first string and is now.
+pub(crate) fn sub_run_extent_ts(
+    painted: bool,
+    paint_ts: Option<(f32, f32)>,
+    sub_start_ts: f32,
+    pen_ts: f32,
+) -> (f32, f32) {
+    match paint_ts {
+        Some((start, end)) if painted && end > start => (start, end),
+        _ => (sub_start_ts, pen_ts),
+    }
+}
+
+/// The matrix and advance `scaled_run_geometry` takes for the painted glyphs
+/// of a string shown at `text_matrix` (see [`painted_span_ts`]).
+pub(crate) fn painted_run(
+    (start_ts, end_ts): (f32, f32),
+    text_matrix: &[f32; 6],
+    text_rise: f32,
+    ctm: &[f32; 6],
+    horizontal_scale: f32,
+) -> ([f32; 6], Option<f32>) {
+    let origin = advanced_tm(text_matrix, start_ts, horizontal_scale);
+    (
+        multiply_matrices(&rise_adjusted(&origin, text_rise), ctm),
+        Some(end_ts - start_ts),
+    )
+}
+
 /// Advance estimate, in unscaled text-space units, for a string shown with a
 /// font that carries no width metrics: half an em per painted code, plus the
 /// character spacing per code and the word spacing per single-byte space
@@ -1023,9 +1088,27 @@ pub(crate) fn extract_page_text_items_with_options(
                             multiply_matrices(&rise_adjusted(&text_matrix, text_rise), &ctm);
                         let rendered_size = effective_font_size(current_font_size, &combined)
                             * type3_scales.get(&current_font).copied().unwrap_or(1.0);
+                        let (run_combined, run_ts) = match painted_span_ts(
+                            options.painted_width,
+                            get_operand_bytes(&op.operands[0]),
+                            &text,
+                            font_widths.get(&current_font),
+                            current_font_size,
+                            char_spacing,
+                            word_spacing,
+                        ) {
+                            Some(painted_ts) => painted_run(
+                                painted_ts,
+                                &text_matrix,
+                                text_rise,
+                                &ctm,
+                                horizontal_scale,
+                            ),
+                            None => (combined, w_ts_opt),
+                        };
                         let geometry = scaled_run_geometry(
-                            &combined,
-                            w_ts_opt,
+                            &run_combined,
+                            run_ts,
                             if glyph_count > 0 {
                                 estimate_ts
                             } else {
@@ -1245,9 +1328,10 @@ pub(crate) fn extract_page_text_items_with_options(
                         // the page until the pen is past the mark again (see
                         // `PenHighWater`).
                         let mut pen_high_water = PenHighWater::new();
-                        // Where the last painted glyph's advance ends, for
+                        // Where the sub-run's first painted glyph starts and
+                        // its last one's advance ends, for
                         // `TextExtractionOptions::painted_width`.
-                        let mut paint_end_ts: Option<f32> = None;
+                        let mut paint_ts: Option<(f32, f32)> = None;
                         // The array's last string, when it is a wide-spaced
                         // boundary string, and the sub-run text before it.
                         let mut deferred_word_gaps: Option<(String, WordGapCandidate)> = None;
@@ -1285,10 +1369,16 @@ pub(crate) fn extract_page_text_items_with_options(
                                         && !current_text.is_empty()
                                     {
                                         // Column gap: flush current segment
-                                        sub_items.push((
-                                            std::mem::take(&mut current_text),
+                                        let (start_ts, end_ts) = sub_run_extent_ts(
+                                            options.painted_width && font_info.is_some(),
+                                            paint_ts.take(),
                                             sub_start_width_ts,
                                             total_width_ts,
+                                        );
+                                        sub_items.push((
+                                            std::mem::take(&mut current_text),
+                                            start_ts,
+                                            end_ts,
                                             std::mem::take(&mut current_estimate_ts),
                                             std::mem::take(&mut current_symbol_rewrite),
                                         ));
@@ -1333,10 +1423,16 @@ pub(crate) fn extract_page_text_items_with_options(
                                         && judged < -split_gap
                                         && !current_text.is_empty()
                                     {
-                                        sub_items.push((
-                                            std::mem::take(&mut current_text),
+                                        let (start_ts, end_ts) = sub_run_extent_ts(
+                                            options.painted_width && font_info.is_some(),
+                                            paint_ts.take(),
                                             sub_start_width_ts,
                                             total_width_ts,
+                                        );
+                                        sub_items.push((
+                                            std::mem::take(&mut current_text),
+                                            start_ts,
+                                            end_ts,
                                             std::mem::take(&mut current_estimate_ts),
                                             std::mem::take(&mut current_symbol_rewrite),
                                         ));
@@ -1417,12 +1513,16 @@ pub(crate) fn extract_page_text_items_with_options(
                                 total_width_ts += element_estimate_ts;
                                 current_estimate_ts += element_estimate_ts;
                             }
+                            let paint_before = paint_ts;
                             if let Some(raw) =
                                 get_operand_bytes(element).filter(|raw| !raw.is_empty())
                             {
                                 pen_high_water
                                     .painted(total_width_ts, is_dependent_sign(raw, font_info));
-                                paint_end_ts = Some(total_width_ts);
+                                paint_ts = Some((
+                                    paint_ts.map_or(element_start_width_ts, |(start, _)| start),
+                                    total_width_ts,
+                                ));
                             }
                             if suppress_glyph_extraction {
                                 actual_text_glyph_count += element_glyphs;
@@ -1476,6 +1576,30 @@ pub(crate) fn extract_page_text_items_with_options(
                                         &font_kinds,
                                     )
                                 {
+                                    // Spaces are no painted glyphs: a string
+                                    // of them paints nothing, and the ones a
+                                    // string starts and ends with stay out.
+                                    if options.painted_width && !text.is_empty() {
+                                        paint_ts = painted_span_ts(
+                                            true,
+                                            get_operand_bytes(element),
+                                            &text,
+                                            font_info,
+                                            current_font_size,
+                                            char_spacing,
+                                            word_spacing,
+                                        )
+                                        .map(|(start, end)| {
+                                            (
+                                                paint_before.map_or(
+                                                    element_start_width_ts + start,
+                                                    |(first, _)| first,
+                                                ),
+                                                element_start_width_ts + end,
+                                            )
+                                        })
+                                        .or(paint_before);
+                                    }
                                     // A short string with word-gap character
                                     // spacing shows its spaces once the spacing
                                     // after it is taken back: by the positive
@@ -1538,19 +1662,15 @@ pub(crate) fn extract_page_text_items_with_options(
                         }
                         // Flush remaining text
                         if !is_invisible && !current_text.trim().is_empty() {
-                            let end_ts = match paint_end_ts {
-                                Some(end)
-                                    if options.painted_width
-                                        && font_info.is_some()
-                                        && end > sub_start_width_ts =>
-                                {
-                                    end
-                                }
-                                _ => total_width_ts,
-                            };
+                            let (start_ts, end_ts) = sub_run_extent_ts(
+                                options.painted_width && font_info.is_some(),
+                                paint_ts,
+                                sub_start_width_ts,
+                                total_width_ts,
+                            );
                             sub_items.push((
                                 current_text,
-                                sub_start_width_ts,
+                                start_ts,
                                 end_ts,
                                 current_estimate_ts,
                                 current_symbol_rewrite,
@@ -1867,9 +1987,27 @@ pub(crate) fn extract_page_text_items_with_options(
                             multiply_matrices(&rise_adjusted(&text_matrix, text_rise), &ctm);
                         let rendered_size = effective_font_size(current_font_size, &combined)
                             * type3_scales.get(&current_font).copied().unwrap_or(1.0);
+                        let (run_combined, run_ts) = match painted_span_ts(
+                            options.painted_width,
+                            get_operand_bytes(show_operand),
+                            &text,
+                            font_widths.get(&current_font),
+                            current_font_size,
+                            char_spacing,
+                            word_spacing,
+                        ) {
+                            Some(painted_ts) => painted_run(
+                                painted_ts,
+                                &text_matrix,
+                                text_rise,
+                                &ctm,
+                                horizontal_scale,
+                            ),
+                            None => (combined, w_ts_opt),
+                        };
                         let geometry = scaled_run_geometry(
-                            &combined,
-                            w_ts_opt,
+                            &run_combined,
+                            run_ts,
                             if glyph_count > 0 {
                                 estimate_ts
                             } else {

@@ -8,7 +8,9 @@ use crate::types::{attach_run_coverage, BoldSource, ItemCoverage, ItemType, Text
 use lopdf::{Document, Encoding, Object, ObjectId};
 use std::collections::HashMap;
 
-use super::content_stream::{estimated_string_advance_ts, PendingSpace};
+use super::content_stream::{
+    estimated_string_advance_ts, painted_run, painted_span_ts, sub_run_extent_ts, PendingSpace,
+};
 use super::fonts::{
     build_font_encodings, build_font_kinds, build_font_widths, build_type3_scales,
     build_type3_y_flips, compute_string_width_ts, extract_text_from_operand,
@@ -876,9 +878,27 @@ fn extract_form_xobject_text_inner(
                         } else {
                             estimated_advance_ts(&text, em_ts)
                         };
+                        let (run_combined, run_ts) = match painted_span_ts(
+                            painted_width,
+                            raw,
+                            &text,
+                            font_widths.get(&current_font),
+                            current_font_size,
+                            char_spacing,
+                            word_spacing,
+                        ) {
+                            Some(painted_ts) => painted_run(
+                                painted_ts,
+                                &text_matrix,
+                                text_rise,
+                                &ctm,
+                                horizontal_scale,
+                            ),
+                            None => (combined, advance_ts),
+                        };
                         let geometry = scaled_run_geometry(
-                            &combined,
-                            advance_ts,
+                            &run_combined,
+                            run_ts,
                             fallback_ts,
                             rendered_size.copysign(current_font_size),
                             type3_y_flips.contains(&current_font),
@@ -1091,9 +1111,10 @@ fn extract_form_xobject_text_inner(
                         // the page until the pen is past the mark again (see
                         // `PenHighWater`).
                         let mut pen_high_water = PenHighWater::new();
-                        // Where the last painted glyph's advance ends, for
+                        // Where the sub-run's first painted glyph starts and
+                        // its last one's advance ends, for
                         // `TextExtractionOptions::painted_width`.
-                        let mut paint_end_ts: Option<f32> = None;
+                        let mut paint_ts: Option<(f32, f32)> = None;
                         // The array's last string, when it is a wide-spaced
                         // boundary string, and the sub-run text before it.
                         let mut deferred_word_gaps: Option<(String, WordGapCandidate)> = None;
@@ -1127,10 +1148,16 @@ fn extract_form_xobject_text_inner(
                                         backward_jump = true;
                                     }
                                     if !hidden && judged < -split_gap && !current_text.is_empty() {
-                                        sub_items.push((
-                                            std::mem::take(&mut current_text),
+                                        let (start_ts, end_ts) = sub_run_extent_ts(
+                                            painted_width && font_info.is_some(),
+                                            paint_ts.take(),
                                             sub_start_width_ts,
                                             total_width_ts,
+                                        );
+                                        sub_items.push((
+                                            std::mem::take(&mut current_text),
+                                            start_ts,
+                                            end_ts,
                                             std::mem::take(&mut current_estimate_ts),
                                             std::mem::take(&mut current_symbol_rewrite),
                                         ));
@@ -1172,10 +1199,16 @@ fn extract_form_xobject_text_inner(
                                         backward_jump = true;
                                     }
                                     if !hidden && judged < -split_gap && !current_text.is_empty() {
-                                        sub_items.push((
-                                            std::mem::take(&mut current_text),
+                                        let (start_ts, end_ts) = sub_run_extent_ts(
+                                            painted_width && font_info.is_some(),
+                                            paint_ts.take(),
                                             sub_start_width_ts,
                                             total_width_ts,
+                                        );
+                                        sub_items.push((
+                                            std::mem::take(&mut current_text),
+                                            start_ts,
+                                            end_ts,
                                             std::mem::take(&mut current_estimate_ts),
                                             std::mem::take(&mut current_symbol_rewrite),
                                         ));
@@ -1213,6 +1246,7 @@ fn extract_form_xobject_text_inner(
                                     );
                                 }
                             }
+                            let element_start_width_ts = total_width_ts;
                             if let Some(fi) = font_info {
                                 if let Some(raw_bytes) = get_operand_bytes(element) {
                                     total_width_ts += compute_string_width_ts(
@@ -1237,12 +1271,16 @@ fn extract_form_xobject_text_inner(
                                 total_width_ts += element_estimate_ts;
                                 current_estimate_ts += element_estimate_ts;
                             }
+                            let paint_before = paint_ts;
                             if let Some(raw) =
                                 get_operand_bytes(element).filter(|raw| !raw.is_empty())
                             {
                                 pen_high_water
                                     .painted(total_width_ts, is_dependent_sign(raw, font_info));
-                                paint_end_ts = Some(total_width_ts);
+                                paint_ts = Some((
+                                    paint_ts.map_or(element_start_width_ts, |(start, _)| start),
+                                    total_width_ts,
+                                ));
                             }
                             if !hidden {
                                 if let Some((text, legacy_symbol_rewrite)) =
@@ -1260,6 +1298,30 @@ fn extract_form_xobject_text_inner(
                                         &font_kinds,
                                     )
                                 {
+                                    // Spaces are no painted glyphs: a string
+                                    // of them paints nothing, and the ones a
+                                    // string starts and ends with stay out.
+                                    if painted_width && !text.is_empty() {
+                                        paint_ts = painted_span_ts(
+                                            true,
+                                            get_operand_bytes(element),
+                                            &text,
+                                            font_info,
+                                            current_font_size,
+                                            char_spacing,
+                                            word_spacing,
+                                        )
+                                        .map(|(start, end)| {
+                                            (
+                                                paint_before.map_or(
+                                                    element_start_width_ts + start,
+                                                    |(first, _)| first,
+                                                ),
+                                                element_start_width_ts + end,
+                                            )
+                                        })
+                                        .or(paint_before);
+                                    }
                                     // A short string with word-gap character
                                     // spacing shows its spaces once the spacing
                                     // after it is taken back: by the positive
@@ -1321,19 +1383,15 @@ fn extract_form_xobject_text_inner(
                             }
                         }
                         if !hidden && !current_text.trim().is_empty() {
-                            let end_ts = match paint_end_ts {
-                                Some(end)
-                                    if painted_width
-                                        && font_info.is_some()
-                                        && end > sub_start_width_ts =>
-                                {
-                                    end
-                                }
-                                _ => total_width_ts,
-                            };
+                            let (start_ts, end_ts) = sub_run_extent_ts(
+                                painted_width && font_info.is_some(),
+                                paint_ts,
+                                sub_start_width_ts,
+                                total_width_ts,
+                            );
                             sub_items.push((
                                 current_text,
-                                sub_start_width_ts,
+                                start_ts,
                                 end_ts,
                                 current_estimate_ts,
                                 current_symbol_rewrite,
