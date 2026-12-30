@@ -2409,11 +2409,45 @@ fn read_builtin_cmap_file(name: &str) -> Option<Cow<'static, [u8]>> {
         .map(|file| Cow::Borrowed(file.contents()))
 }
 
-fn parse_binary_cmap(data: &[u8]) -> Result<ToUnicodeCMap, String> {
+/// One mapping of a binary CMap. `size` is the byte length of its codes.
+enum BinaryCMapItem<'a> {
+    CodeSpace {
+        size: usize,
+    },
+    CidChar {
+        code: u32,
+        cid: u32,
+        size: usize,
+    },
+    CidRange {
+        start: u32,
+        end: u32,
+        cid: u32,
+        size: usize,
+    },
+    BfChar {
+        code: u32,
+        dst: &'a [u8],
+    },
+    BfRange {
+        start: u32,
+        end: u32,
+        dst: &'a [u8],
+    },
+}
+
+/// Walk a binary CMap, pdf.js's packed form of a CMap file, handing each
+/// mapping to `item`; returns the CMap it builds on (`usecmap`). Within a
+/// section every item after the first is stored as its difference from the
+/// one before, as `BinaryCMapReader` of pdf.js reads it.
+fn read_binary_cmap(
+    data: &[u8],
+    mut item: impl FnMut(BinaryCMapItem),
+) -> Result<Option<String>, String> {
+    // A bf source code is two bytes whatever the section's data size is.
+    const UCS2: usize = 1;
     let mut stream = BinaryCMapStream::new(data);
     let _header = stream.read_byte().ok_or("unexpected EOF in bcmap header")?;
-
-    let mut cmap = ToUnicodeCMap::new();
     let mut use_cmap: Option<String> = None;
 
     while let Some(b) = stream.read_byte() {
@@ -2432,70 +2466,163 @@ fn parse_binary_cmap(data: &[u8]) -> Result<ToUnicodeCMap, String> {
             continue;
         }
         let sequence = (b & 0x10) != 0;
-        let data_size = (b & 0x0f) as usize;
-        if data_size + 1 > 16 {
+        let size = (b & 0x0f) as usize;
+        if size + 1 > 16 {
             return Err("invalid dataSize in bcmap".to_string());
         }
-        let subitems = stream.read_number()? as usize;
+        let subitems = stream.read_number()?;
         match typ {
-            4 => {
-                // bfchar
-                for i in 0..subitems {
-                    let src = stream.read_hex_number(1)?;
-                    let dst = stream.read_hex_bytes(data_size + 1)?;
-                    let src_code = hex_to_u32(&src) as u16;
-                    if let Some(s) = bytes_to_unicode_string(&dst) {
-                        cmap.char_map.insert(src_code, s);
-                    }
-                    if i + 1 < subitems && sequence {
-                        // sequence handled by encoded data, nothing to do
+            // codespacerange, and notdefrange with a CID after each range
+            0 | 1 => {
+                stream.read_hex_bytes(size + 1)?;
+                stream.read_hex_number(size)?;
+                if typ == 1 {
+                    stream.read_number()?;
+                }
+                for _ in 1..subitems {
+                    stream.read_hex_number(size)?;
+                    stream.read_hex_number(size)?;
+                    if typ == 1 {
+                        stream.read_number()?;
                     }
                 }
+                if typ == 0 {
+                    item(BinaryCMapItem::CodeSpace { size: size + 1 });
+                }
             }
-            5 => {
-                // bfrange
-                for _ in 0..subitems {
-                    let start = stream.read_hex_number(1)?;
-                    let end_delta = stream.read_hex_number(1)?;
-                    let mut end = start.clone();
-                    add_hex(&mut end, &end_delta);
-                    let dst = stream.read_hex_bytes(data_size + 1)?;
-                    let start_code = hex_to_u32(&start) as u16;
-                    let end_code = hex_to_u32(&end) as u16;
-                    if let Some(s) = bytes_to_unicode_string(&dst) {
-                        if s.chars().count() == 1 {
-                            let base = s.chars().next().unwrap() as u32;
-                            cmap.ranges.push((start_code, end_code, base));
+            // cidchar
+            2 => {
+                let mut code = stream.read_hex_bytes(size + 1)?;
+                let mut cid = stream.read_number()?;
+                for i in 0..subitems.max(1) {
+                    if i > 0 {
+                        inc_hex(&mut code);
+                        if !sequence {
+                            let step = stream.read_hex_number(size)?;
+                            add_hex(&mut code, &step);
+                        }
+                        cid = cid
+                            .wrapping_add(1)
+                            .wrapping_add_signed(stream.read_signed()?);
+                    }
+                    item(BinaryCMapItem::CidChar {
+                        code: hex_to_u32(&code),
+                        cid,
+                        size: size + 1,
+                    });
+                }
+            }
+            // cidrange
+            3 => {
+                let mut start = stream.read_hex_bytes(size + 1)?;
+                let mut end = stream.read_hex_number(size)?;
+                add_hex(&mut end, &start);
+                let mut cid = stream.read_number()?;
+                for i in 0..subitems.max(1) {
+                    if i > 0 {
+                        inc_hex(&mut end);
+                        if sequence {
+                            start.clone_from(&end);
                         } else {
-                            // Expand multi-char sequences
-                            let mut cid = start_code;
-                            for ch in s.chars() {
-                                cmap.char_map.insert(cid, ch.to_string());
-                                if cid == end_code {
-                                    break;
-                                }
-                                cid = cid.saturating_add(1);
-                            }
+                            start = stream.read_hex_number(size)?;
+                            add_hex(&mut start, &end);
                         }
+                        end = stream.read_hex_number(size)?;
+                        add_hex(&mut end, &start);
+                        cid = stream.read_number()?;
                     }
+                    item(BinaryCMapItem::CidRange {
+                        start: hex_to_u32(&start),
+                        end: hex_to_u32(&end),
+                        cid,
+                        size: size + 1,
+                    });
                 }
             }
-            _ => {
-                // Skip unsupported types by consuming their payload.
-                // We only implement bfchar/bfrange for UCS2 maps.
-                for _ in 0..subitems {
-                    // Best-effort skip: read a few fields based on type.
-                    if typ <= 3 {
-                        let _ = stream.read_hex_number(data_size)?;
-                        let _ = stream.read_hex_number(data_size)?;
-                        if typ >= 1 {
-                            let _ = stream.read_number()?;
+            // bfchar
+            4 => {
+                let mut code = stream.read_hex_bytes(UCS2 + 1)?;
+                let mut dst = stream.read_hex_bytes(size + 1)?;
+                for i in 0..subitems.max(1) {
+                    if i > 0 {
+                        inc_hex(&mut code);
+                        if !sequence {
+                            let step = stream.read_hex_number(UCS2)?;
+                            add_hex(&mut code, &step);
                         }
+                        inc_hex(&mut dst);
+                        let step = stream.read_hex_signed(size)?;
+                        add_hex(&mut dst, &step);
+                    }
+                    item(BinaryCMapItem::BfChar {
+                        code: hex_to_u32(&code),
+                        dst: &dst,
+                    });
+                }
+            }
+            // bfrange
+            5 => {
+                let mut start = stream.read_hex_bytes(UCS2 + 1)?;
+                let mut end = stream.read_hex_number(UCS2)?;
+                add_hex(&mut end, &start);
+                let mut dst = stream.read_hex_bytes(size + 1)?;
+                for i in 0..subitems.max(1) {
+                    if i > 0 {
+                        inc_hex(&mut end);
+                        if sequence {
+                            start.clone_from(&end);
+                        } else {
+                            start = stream.read_hex_number(UCS2)?;
+                            add_hex(&mut start, &end);
+                        }
+                        end = stream.read_hex_number(UCS2)?;
+                        add_hex(&mut end, &start);
+                        dst = stream.read_hex_bytes(size + 1)?;
+                    }
+                    item(BinaryCMapItem::BfRange {
+                        start: hex_to_u32(&start),
+                        end: hex_to_u32(&end),
+                        dst: &dst,
+                    });
+                }
+            }
+            _ => return Err(format!("unknown bcmap section type {typ}")),
+        }
+    }
+    Ok(use_cmap)
+}
+
+fn parse_binary_cmap(data: &[u8]) -> Result<ToUnicodeCMap, String> {
+    let mut cmap = ToUnicodeCMap::new();
+    let use_cmap = read_binary_cmap(data, |item| match item {
+        BinaryCMapItem::BfChar { code, dst } => {
+            if let Some(s) = bytes_to_unicode_string(dst) {
+                cmap.char_map.insert(code as u16, s);
+            }
+        }
+        BinaryCMapItem::BfRange { start, end, dst } => {
+            let (start, end) = (start as u16, end as u16);
+            match dst {
+                // One UTF-16 unit that is a character: the range counts up from it.
+                &[high, low]
+                    if char::from_u32(u16::from_be_bytes([high, low]) as u32).is_some() =>
+                {
+                    cmap.ranges
+                        .push((start, end, u16::from_be_bytes([high, low]) as u32));
+                }
+                _ => {
+                    let mut dst = dst.to_vec();
+                    for code in start..=end {
+                        if let Some(s) = bytes_to_unicode_string(&dst) {
+                            cmap.char_map.insert(code, s);
+                        }
+                        inc_hex(&mut dst);
                     }
                 }
             }
         }
-    }
+        _ => {}
+    })?;
 
     cmap.ranges.sort_unstable_by_key(|&(start, _, _)| start);
     if let Some(name) = use_cmap {
@@ -2570,6 +2697,26 @@ impl<'a> BinaryCMapStream<'a> {
         Ok(out)
     }
 
+    fn read_signed(&mut self) -> Result<i32, String> {
+        let n = self.read_number()?;
+        Ok(if n & 1 != 0 {
+            !((n >> 1) as i32)
+        } else {
+            (n >> 1) as i32
+        })
+    }
+
+    fn read_hex_signed(&mut self, size: usize) -> Result<Vec<u8>, String> {
+        let mut num = self.read_hex_number(size)?;
+        let sign = if num[size] & 1 != 0 { 0xff } else { 0 };
+        let mut c = 0u16;
+        for byte in &mut num {
+            c = ((c & 1) << 8) | *byte as u16;
+            *byte = (c >> 1) as u8 ^ sign;
+        }
+        Ok(num)
+    }
+
     fn read_hex_bytes(&mut self, len: usize) -> Result<Vec<u8>, String> {
         if self.pos + len > self.data.len() {
             return Err("unexpected EOF in bcmap".to_string());
@@ -2607,6 +2754,16 @@ fn add_hex(a: &mut [u8], b: &[u8]) {
     }
 }
 
+fn inc_hex(a: &mut [u8]) {
+    for byte in a.iter_mut().rev() {
+        let (next, carry) = byte.overflowing_add(1);
+        *byte = next;
+        if !carry {
+            break;
+        }
+    }
+}
+
 fn bytes_to_unicode_string(bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() {
         return None;
@@ -2615,13 +2772,13 @@ fn bytes_to_unicode_string(bytes: &[u8]) -> Option<String> {
         // Treat as latin-1 bytes
         return Some(bytes.iter().map(|&b| b as char).collect());
     }
-    let mut out = String::new();
-    for chunk in bytes.as_chunks::<2>().0 {
-        let cp = u16::from_be_bytes(*chunk) as u32;
-        if let Some(ch) = char::from_u32(cp) {
-            out.push(ch);
-        }
-    }
+    // UTF-16BE: a character past the BMP is a surrogate pair.
+    let units = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_be_bytes(*c));
+    let out: String = char::decode_utf16(units).filter_map(Result::ok).collect();
     if out.is_empty() {
         None
     } else {
@@ -2940,83 +3097,29 @@ fn assign_encoding_cid(
 }
 
 fn parse_binary_cmap_encoding(data: &[u8]) -> Result<EncodingCMap, String> {
-    let mut stream = BinaryCMapStream::new(data);
-    let _header = stream.read_byte().ok_or("unexpected EOF in bcmap header")?;
     let mut map: HashMap<u16, u16> = HashMap::new();
     let mut max_code_size: u8 = 1;
-    let mut use_cmap: Option<String> = None;
-
-    while let Some(b) = stream.read_byte() {
-        let typ = b >> 5;
-        if typ == 7 {
-            match b & 0x1f {
-                0 => {
-                    stream.read_string()?;
-                }
-                1 => {
-                    let name = stream.read_string()?;
-                    use_cmap = Some(name);
-                }
-                _ => {}
-            }
-            continue;
+    let use_cmap = read_binary_cmap(data, |item| match item {
+        BinaryCMapItem::CodeSpace { size } => max_code_size = max_code_size.max(size as u8),
+        BinaryCMapItem::CidChar { code, cid, size } => {
+            max_code_size = max_code_size.max(size as u8);
+            map.insert(code as u16, cid as u16);
         }
-        let _sequence = (b & 0x10) != 0;
-        let data_size = (b & 0x0f) as usize;
-        if data_size + 1 > 16 {
-            return Err("invalid dataSize in bcmap".to_string());
-        }
-        max_code_size = max_code_size.max((data_size + 1) as u8);
-        let subitems = stream.read_number()? as usize;
-        match typ {
-            2 => {
-                // cidchar
-                let mut prev_code: u32 = 0;
-                for i in 0..subitems {
-                    let code_bytes = stream.read_hex_number(data_size)?;
-                    let code = hex_to_u32(&code_bytes);
-                    let cid = stream.read_number()? as u16;
-                    if i == 0 {
-                        prev_code = code;
-                        map.insert(code as u16, cid);
-                        continue;
-                    }
-                    if _sequence {
-                        prev_code = prev_code.saturating_add(1);
-                        map.insert(prev_code as u16, cid);
-                    } else {
-                        map.insert(code as u16, cid);
-                        prev_code = code;
-                    }
-                }
-            }
-            3 => {
-                // cidrange
-                for _ in 0..subitems {
-                    let start = stream.read_hex_number(data_size)?;
-                    let end_delta = stream.read_hex_number(data_size)?;
-                    let mut end = start.clone();
-                    add_hex(&mut end, &end_delta);
-                    let cid_start = stream.read_number()? as u16;
-                    let start_code = hex_to_u32(&start) as u16;
-                    let end_code = hex_to_u32(&end) as u16;
-                    let mut cid = cid_start;
-                    for code in start_code..=end_code {
-                        map.insert(code, cid);
-                        cid = cid.saturating_add(1);
-                    }
-                }
-            }
-            _ => {
-                // Skip other types
-                for _ in 0..subitems {
-                    let _ = stream.read_hex_number(data_size)?;
-                    let _ = stream.read_hex_number(data_size)?;
-                    let _ = stream.read_number()?;
-                }
+        BinaryCMapItem::CidRange {
+            start,
+            end,
+            cid,
+            size,
+        } => {
+            max_code_size = max_code_size.max(size as u8);
+            let mut cid = cid as u16;
+            for code in start as u16..=end as u16 {
+                map.insert(code, cid);
+                cid = cid.saturating_add(1);
             }
         }
-    }
+        _ => {}
+    })?;
 
     if let Some(name) = use_cmap {
         if let Some(base) = load_builtin_encoding_cmap(&name) {
@@ -3764,6 +3867,37 @@ mod tests {
             assert_eq!(embedded, disk.as_slice(), "{name}");
         }
         assert!(BUILTIN_CMAPS.get_file("does-not-exist.bcmap").is_none());
+    }
+
+    #[test]
+    fn builtin_cmaps_are_read() {
+        // Every embedded file is read to its end.
+        for file in BUILTIN_CMAPS.files() {
+            let name = file.path().to_string_lossy();
+            if name.ends_with("UCS2.bcmap") {
+                parse_binary_cmap(file.contents()).unwrap_or_else(|e| panic!("{name}: {e}"));
+            } else if name.ends_with(".bcmap") {
+                parse_binary_cmap_encoding(file.contents())
+                    .unwrap_or_else(|e| panic!("{name}: {e}"));
+            }
+        }
+        // A CID of each collection is the character Adobe's table gives it,
+        // one past the BMP too, and a code of a legacy encoding selects it.
+        for (ordering, cid, text) in [
+            ("GB1", 4559, "中"),
+            ("Japan1", 3284, "日"),
+            ("Japan1", 7641, "\u{28CDD}"),
+            ("CNS1", 661, "中"),
+            ("Korea1", 3296, "한"),
+        ] {
+            let cmap = build_cmap_from_builtin_cmap(ordering).unwrap();
+            assert_eq!(cmap.lookup(cid).as_deref(), Some(text), "{ordering}");
+        }
+        for (name, code, cid) in [("GBK-EUC-H", 0xD6D0, 4559), ("90ms-RKSJ-H", 0x93FA, 3284)] {
+            let encoding = load_builtin_encoding_cmap(name).unwrap();
+            assert_eq!(encoding.map.get(&code), Some(&cid), "{name}");
+            assert_eq!(encoding.code_byte_length, 2, "{name}");
+        }
     }
 
     #[test]
