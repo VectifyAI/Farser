@@ -886,6 +886,23 @@ fn extract_form_xobject_text_inner(
                             current_font_size,
                             char_spacing,
                             word_spacing,
+                            |code| {
+                                cmap_decisions.without_coverage(|decisions| {
+                                    extract_text_from_operand(
+                                        code,
+                                        &current_font,
+                                        font_base_names.get(&current_font).map(|s| s.as_str()),
+                                        font_cmaps,
+                                        &font_tounicode_refs,
+                                        &inline_cmaps,
+                                        &font_encodings,
+                                        &encoding_cache,
+                                        decisions,
+                                        &font_widths,
+                                        &font_kinds,
+                                    )
+                                })
+                            },
                         ) {
                             Some(painted_ts) => painted_run(
                                 painted_ts,
@@ -1298,6 +1315,25 @@ fn extract_form_xobject_text_inner(
                                         &font_kinds,
                                     )
                                 {
+                                    let mut read_code = |code: &Object| {
+                                        cmap_decisions.without_coverage(|decisions| {
+                                            extract_text_from_operand(
+                                                code,
+                                                &current_font,
+                                                font_base_names
+                                                    .get(&current_font)
+                                                    .map(|s| s.as_str()),
+                                                font_cmaps,
+                                                &font_tounicode_refs,
+                                                &inline_cmaps,
+                                                &font_encodings,
+                                                &encoding_cache,
+                                                decisions,
+                                                &font_widths,
+                                                &font_kinds,
+                                            )
+                                        })
+                                    };
                                     // Spaces are no painted glyphs: a string
                                     // of them paints nothing, and the ones a
                                     // string starts and ends with stay out.
@@ -1310,6 +1346,7 @@ fn extract_form_xobject_text_inner(
                                             current_font_size,
                                             char_spacing,
                                             word_spacing,
+                                            &mut read_code,
                                         )
                                         .map(|(start, end)| {
                                             (
@@ -1337,25 +1374,7 @@ fn extract_form_xobject_text_inner(
                                             char_spacing,
                                             word_spacing,
                                             space_threshold,
-                                            |code| {
-                                                cmap_decisions.without_coverage(|decisions| {
-                                                    extract_text_from_operand(
-                                                        code,
-                                                        &current_font,
-                                                        font_base_names
-                                                            .get(&current_font)
-                                                            .map(|s| s.as_str()),
-                                                        font_cmaps,
-                                                        &font_tounicode_refs,
-                                                        &inline_cmaps,
-                                                        &font_encodings,
-                                                        &encoding_cache,
-                                                        decisions,
-                                                        &font_widths,
-                                                        &font_kinds,
-                                                    )
-                                                })
-                                            },
+                                            &mut read_code,
                                         )
                                     });
                                     let strings_follow =

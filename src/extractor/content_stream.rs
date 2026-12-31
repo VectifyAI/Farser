@@ -11,7 +11,7 @@ use crate::types::{
 };
 use crate::PdfError;
 use log::trace;
-use lopdf::{Document, Encoding, Object, ObjectId};
+use lopdf::{Document, Encoding, Object, ObjectId, StringFormat};
 use std::collections::HashMap;
 
 use super::fonts::{
@@ -137,12 +137,36 @@ pub(crate) fn shown_glyph_count(raw: Option<&[u8]>, font: Option<&FontWidthInfo>
     raw.map_or(0, |bytes| bytes.len().div_ceil(code_size))
 }
 
+/// The bytes of the codes `codes` starts with that read (`decode`) as the
+/// whitespace `spaces`; `cut` takes a code's reading off it.
+fn space_code_bytes<'a>(
+    codes: impl Iterator<Item = &'a [u8]>,
+    mut spaces: &str,
+    cut: for<'s> fn(&'s str, &str) -> Option<&'s str>,
+    mut decode: impl FnMut(&Object) -> Option<(String, bool)>,
+) -> usize {
+    codes
+        .take_while(|code| {
+            if spaces.is_empty() {
+                return false;
+            }
+            let label = decode(&Object::String(code.to_vec(), StringFormat::Literal));
+            let rest =
+                label.and_then(|(label, _)| cut(spaces, &label).filter(|_| !label.is_empty()));
+            rest.map(|rest| spaces = rest).is_some()
+        })
+        .map(<[u8]>::len)
+        .sum()
+}
+
 /// With `TextExtractionOptions::painted_width`, where a shown string's
 /// painted glyphs start and end, in unscaled text-space units from the
-/// string's origin. The spaces it starts and ends with, as its decoded
-/// `text` counts them, paint nothing: they stay out with the `Tc` and `Tw`
-/// they carry. `None` without the option, for a string of nothing but
-/// spaces, and for a font without width metrics, whose box is an estimate.
+/// string's origin. The codes that read (`decode`) as the whitespace its
+/// `text` starts and ends with paint nothing: they stay out with the `Tc`
+/// and `Tw` they carry. A code that reads as a letter and a space paints.
+/// `None` without the option, for a string of nothing but spaces, and for
+/// a font without width metrics, whose box is an estimate.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn painted_span_ts(
     painted_width: bool,
     raw: Option<&[u8]>,
@@ -151,6 +175,7 @@ pub(crate) fn painted_span_ts(
     font_size: f32,
     char_spacing: f32,
     word_spacing: f32,
+    mut decode: impl FnMut(&Object) -> Option<(String, bool)>,
 ) -> Option<(f32, f32)> {
     let (true, Some(bytes), Some(font)) = (painted_width, raw, font) else {
         return None;
@@ -159,15 +184,25 @@ pub(crate) fn painted_span_ts(
         return None;
     }
     let code_size = if font.is_cid { 2 } else { 1 };
-    let codes = |spaces: usize| (spaces * code_size).min(bytes.len());
-    let leading = codes(text.chars().take_while(|c| c.is_whitespace()).count());
-    let trailing = codes(text.chars().rev().take_while(|c| c.is_whitespace()).count());
+    let leading = space_code_bytes(
+        bytes.chunks(code_size),
+        &text[..text.len() - text.trim_start().len()],
+        |spaces, label| spaces.strip_prefix(label),
+        &mut decode,
+    );
+    let trailing = space_code_bytes(
+        bytes.chunks(code_size).rev(),
+        &text[text.trim_end().len()..],
+        |spaces, label| spaces.strip_suffix(label),
+        &mut decode,
+    );
     let width =
         |shown: &[u8]| compute_string_width_ts(shown, font, font_size, char_spacing, word_spacing);
-    Some((
+    let (start, end) = (
         width(&bytes[..leading]),
         width(&bytes[..bytes.len() - trailing]),
-    ))
+    );
+    (end >= start).then_some((start, end))
 }
 
 /// Where a `TJ` sub-run's box starts and ends, in unscaled text-space units
@@ -1096,6 +1131,23 @@ pub(crate) fn extract_page_text_items_with_options(
                             current_font_size,
                             char_spacing,
                             word_spacing,
+                            |code| {
+                                cmap_decisions.without_coverage(|decisions| {
+                                    extract_text_from_operand(
+                                        code,
+                                        &current_font,
+                                        font_base_names.get(&current_font).map(|s| s.as_str()),
+                                        font_cmaps,
+                                        &font_tounicode_refs,
+                                        &inline_cmaps,
+                                        &font_encodings,
+                                        &encoding_cache,
+                                        decisions,
+                                        &font_widths,
+                                        &font_kinds,
+                                    )
+                                })
+                            },
                         ) {
                             Some(painted_ts) => painted_run(
                                 painted_ts,
@@ -1576,6 +1628,25 @@ pub(crate) fn extract_page_text_items_with_options(
                                         &font_kinds,
                                     )
                                 {
+                                    let mut read_code = |code: &Object| {
+                                        cmap_decisions.without_coverage(|decisions| {
+                                            extract_text_from_operand(
+                                                code,
+                                                &current_font,
+                                                font_base_names
+                                                    .get(&current_font)
+                                                    .map(|s| s.as_str()),
+                                                font_cmaps,
+                                                &font_tounicode_refs,
+                                                &inline_cmaps,
+                                                &font_encodings,
+                                                &encoding_cache,
+                                                decisions,
+                                                &font_widths,
+                                                &font_kinds,
+                                            )
+                                        })
+                                    };
                                     // Spaces are no painted glyphs: a string
                                     // of them paints nothing, and the ones a
                                     // string starts and ends with stay out.
@@ -1588,6 +1659,7 @@ pub(crate) fn extract_page_text_items_with_options(
                                             current_font_size,
                                             char_spacing,
                                             word_spacing,
+                                            &mut read_code,
                                         )
                                         .map(|(start, end)| {
                                             (
@@ -1615,25 +1687,7 @@ pub(crate) fn extract_page_text_items_with_options(
                                             char_spacing,
                                             word_spacing,
                                             space_threshold,
-                                            |code| {
-                                                cmap_decisions.without_coverage(|decisions| {
-                                                    extract_text_from_operand(
-                                                        code,
-                                                        &current_font,
-                                                        font_base_names
-                                                            .get(&current_font)
-                                                            .map(|s| s.as_str()),
-                                                        font_cmaps,
-                                                        &font_tounicode_refs,
-                                                        &inline_cmaps,
-                                                        &font_encodings,
-                                                        &encoding_cache,
-                                                        decisions,
-                                                        &font_widths,
-                                                        &font_kinds,
-                                                    )
-                                                })
-                                            },
+                                            &mut read_code,
                                         )
                                     });
                                     let strings_follow =
@@ -1995,6 +2049,23 @@ pub(crate) fn extract_page_text_items_with_options(
                             current_font_size,
                             char_spacing,
                             word_spacing,
+                            |code| {
+                                cmap_decisions.without_coverage(|decisions| {
+                                    extract_text_from_operand(
+                                        code,
+                                        &current_font,
+                                        font_base_names.get(&current_font).map(|s| s.as_str()),
+                                        font_cmaps,
+                                        &font_tounicode_refs,
+                                        &inline_cmaps,
+                                        &font_encodings,
+                                        &encoding_cache,
+                                        decisions,
+                                        &font_widths,
+                                        &font_kinds,
+                                    )
+                                })
+                            },
                         ) {
                             Some(painted_ts) => painted_run(
                                 painted_ts,
