@@ -66,7 +66,10 @@ pub struct ReadOptions {
     pub include_invisible: bool,
     /// End a run's box at its last painted glyph, as PDFium's char boxes do,
     /// not past the positioning that follows its last string: `[(IN) 562] TJ`
-    /// is then 6.3 pt wide, not 1.8.
+    /// is then 6.3 pt wide, not 1.8. The spaces a run starts and ends with
+    /// are no painted glyphs: its box leaves them out. For the runs as
+    /// painted: `merge_lines` joins runs by their advances, and these boxes
+    /// leave a gap at every space.
     pub painted_width: bool,
 }
 
