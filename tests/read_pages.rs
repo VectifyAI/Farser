@@ -169,6 +169,23 @@ fn painted_width_leaves_out_the_spaces_at_a_runs_ends() {
             (100.0, 20.0),
             (105.0, 10.0),
         ),
+        // The glyphs an ActualText stands for: one string, an array whose
+        // pen is pulled back 30 pt, and strings of their own for the spaces.
+        (
+            "BT /F1 10 Tf 30 Tw 100 100 Td /Span <</ActualText ( IN )>> BDC ( IN ) Tj EMC ET",
+            (100.0, 80.0),
+            (135.0, 10.0),
+        ),
+        (
+            "BT /F1 10 Tf 30 Tw 100 100 Td /Span <</ActualText (A IN )>> BDC [( A IN ) 3000] TJ EMC ET",
+            (100.0, 90.0),
+            (135.0, 50.0),
+        ),
+        (
+            "BT /F1 10 Tf 100 100 Td /Span <</ActualText (IN )>> BDC 0 0 ( ) \" (IN) Tj ( ) Tj EMC ET",
+            (100.0, 20.0),
+            (105.0, 10.0),
+        ),
     ] {
         for (got, want) in [
             (run(content, false), advance),

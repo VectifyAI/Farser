@@ -457,6 +457,55 @@ impl ActualTextBounds {
     }
 }
 
+/// With `TextExtractionOptions::painted_width`, the text matrices at the
+/// first glyph an ActualText span paints and after its last. The spaces it
+/// starts and ends with stay out, as they do of any run's box.
+#[derive(Default)]
+struct ActualTextPaint(Option<([f32; 6], [f32; 6])>);
+
+impl ActualTextPaint {
+    /// Take in a string shown at `text_matrix`. One that does not decode
+    /// paints every code it has.
+    #[allow(clippy::too_many_arguments)]
+    fn include(
+        &mut self,
+        shown: &Object,
+        font: Option<&FontWidthInfo>,
+        font_size: f32,
+        char_spacing: f32,
+        word_spacing: f32,
+        text_matrix: &[f32; 6],
+        horizontal_scale: f32,
+        mut decode: impl FnMut(&Object) -> Option<(String, bool)>,
+    ) {
+        let (Some(raw), Some(info)) = (get_operand_bytes(shown), font) else {
+            return;
+        };
+        let painted = match decode(shown).filter(|(text, _)| !text.is_empty()) {
+            Some((text, _)) => painted_span_ts(
+                true,
+                Some(raw),
+                &text,
+                font,
+                font_size,
+                char_spacing,
+                word_spacing,
+                decode,
+            ),
+            None if raw.is_empty() => None,
+            None => Some((
+                0.0,
+                compute_string_width_ts(raw, info, font_size, char_spacing, word_spacing),
+            )),
+        };
+        if let Some((start_ts, end_ts)) = painted {
+            let at = |ts| advanced_tm(text_matrix, ts, horizontal_scale);
+            let first = self.0.map_or_else(|| at(start_ts), |(first, _)| first);
+            self.0 = Some((first, at(end_ts)));
+        }
+    }
+}
+
 /// Switches of one page's text extraction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TextExtractionOptions {
@@ -793,6 +842,7 @@ pub(crate) fn extract_page_text_items_with_options(
                                                 // when its font has no width metrics.
     let mut actual_text_glyph_count: usize = 0;
     let mut actual_text_bounds = ActualTextBounds::default();
+    let mut actual_text_painted = ActualTextPaint::default();
     /// Get the innermost MCID from the marked content stack.
     fn current_mcid(stack: &[MarkedContentEntry]) -> Option<i64> {
         stack.iter().rev().find_map(|e| e.mcid)
@@ -1082,6 +1132,34 @@ pub(crate) fn extract_page_text_items_with_options(
                                 horizontal_scale,
                                 current_font_size,
                                 text_rendering_mode,
+                            );
+                        }
+                        if options.painted_width {
+                            actual_text_painted.include(
+                                &op.operands[0],
+                                font_widths.get(&current_font),
+                                current_font_size,
+                                char_spacing,
+                                word_spacing,
+                                &text_matrix,
+                                horizontal_scale,
+                                |code| {
+                                    cmap_decisions.without_coverage(|decisions| {
+                                        extract_text_from_operand(
+                                            code,
+                                            &current_font,
+                                            font_base_names.get(&current_font).map(|s| s.as_str()),
+                                            font_cmaps,
+                                            &font_tounicode_refs,
+                                            &inline_cmaps,
+                                            &font_encodings,
+                                            &encoding_cache,
+                                            decisions,
+                                            &font_widths,
+                                            &font_kinds,
+                                        )
+                                    })
+                                },
                             );
                         }
                         let cursor_ts = w_ts_opt.unwrap_or(estimate_ts);
@@ -1611,6 +1689,40 @@ pub(crate) fn extract_page_text_items_with_options(
                                         text_rendering_mode,
                                     );
                                 }
+                                if options.painted_width {
+                                    actual_text_painted.include(
+                                        element,
+                                        font_info,
+                                        current_font_size,
+                                        char_spacing,
+                                        word_spacing,
+                                        &advanced_tm(
+                                            &text_matrix,
+                                            element_start_width_ts,
+                                            horizontal_scale,
+                                        ),
+                                        horizontal_scale,
+                                        |code| {
+                                            cmap_decisions.without_coverage(|decisions| {
+                                                extract_text_from_operand(
+                                                    code,
+                                                    &current_font,
+                                                    font_base_names
+                                                        .get(&current_font)
+                                                        .map(|s| s.as_str()),
+                                                    font_cmaps,
+                                                    &font_tounicode_refs,
+                                                    &inline_cmaps,
+                                                    &font_encodings,
+                                                    &encoding_cache,
+                                                    decisions,
+                                                    &font_widths,
+                                                    &font_kinds,
+                                                )
+                                            })
+                                        },
+                                    );
+                                }
                             }
                             if !is_invisible {
                                 if let Some((text, legacy_symbol_rewrite)) =
@@ -2013,6 +2125,36 @@ pub(crate) fn extract_page_text_items_with_options(
                         text_rendering_mode,
                     );
                 }
+                if let Some(shown) = show_operand.filter(|_| suppress_glyph_extraction) {
+                    if options.painted_width {
+                        actual_text_painted.include(
+                            shown,
+                            font_widths.get(&current_font),
+                            current_font_size,
+                            char_spacing,
+                            word_spacing,
+                            &text_matrix,
+                            horizontal_scale,
+                            |code| {
+                                cmap_decisions.without_coverage(|decisions| {
+                                    extract_text_from_operand(
+                                        code,
+                                        &current_font,
+                                        font_base_names.get(&current_font).map(|s| s.as_str()),
+                                        font_cmaps,
+                                        &font_tounicode_refs,
+                                        &inline_cmaps,
+                                        &font_encodings,
+                                        &encoding_cache,
+                                        decisions,
+                                        &font_widths,
+                                        &font_kinds,
+                                    )
+                                })
+                            },
+                        );
+                    }
+                }
                 if text_rendering_mode == 3
                     && !include_invisible
                     && show_operand
@@ -2364,6 +2506,7 @@ pub(crate) fn extract_page_text_items_with_options(
                     actual_text_estimate_ts = 0.0;
                     actual_text_glyph_count = 0;
                     actual_text_bounds = ActualTextBounds::default();
+                    actual_text_painted = ActualTextPaint::default();
                 }
                 marked_content_stack.push(MarkedContentEntry { actual_text, mcid });
             }
@@ -2379,6 +2522,10 @@ pub(crate) fn extract_page_text_items_with_options(
                         let glyph_rise = actual_text_glyph_rise.take();
                         let entry_tm = actual_text_start_tm.take();
                         if let Some(start_tm) = glyph_tm.or(entry_tm) {
+                            let (start_tm, end_tm) = std::mem::take(&mut actual_text_painted)
+                                .0
+                                .filter(|_| actual_text_glyphs_measured)
+                                .unwrap_or((start_tm, text_matrix));
                             let rise = glyph_rise.unwrap_or(actual_text_start_rise);
                             let combined = multiply_matrices(&rise_adjusted(&start_tm, rise), &ctm);
                             // The font and `Tf` size in force when the span's
@@ -2418,8 +2565,8 @@ pub(crate) fn extract_page_text_items_with_options(
                                 if actual_text_glyph_count > 0 && !actual_text_glyphs_measured {
                                     None
                                 } else {
-                                    let dx = text_matrix[4] - start_tm[4];
-                                    let dy = text_matrix[5] - start_tm[5];
+                                    let dx = end_tm[4] - start_tm[4];
+                                    let dy = end_tm[5] - start_tm[5];
                                     let axis_len_sq =
                                         start_tm[0] * start_tm[0] + start_tm[1] * start_tm[1];
                                     if axis_len_sq > f32::EPSILON {
