@@ -2,6 +2,8 @@
 
 use thiserror::Error;
 
+use crate::types::PdfRect;
+
 /// Default rendering resolution for OCR.
 pub const DEFAULT_RENDER_DPI: f32 = 150.0;
 
@@ -150,6 +152,12 @@ impl PageTransform {
     /// Height of the bitmap this transform describes.
     pub fn pixel_height(&self) -> u32 {
         self.pixel_height
+    }
+
+    /// The PDF-space point, bottom-left origin, of a bitmap point.
+    fn pixel_to_page(&self, x: f64, y: f64) -> (f32, f32) {
+        let [a, b, c, d, e, f] = self.forward;
+        ((a * x + b * y + e) as f32, (c * x + d * y + f) as f32)
     }
 }
 
@@ -312,6 +320,34 @@ impl RenderedPage {
     /// Owned bitmap bytes, with rows ordered top-to-bottom.
     pub fn pixels(&self) -> &[u8] {
         &self.pixels
+    }
+
+    /// The PDF user-space rectangle of a bitmap rectangle.
+    pub(crate) fn pixel_rect_to_pdf_rect(
+        &self,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+    ) -> PdfRect {
+        let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for (x, y) in [
+            (x, y),
+            (x + width, y),
+            (x, y + height),
+            (x + width, y + height),
+        ] {
+            let (x, y) = self.transform.pixel_to_page(x, y);
+            (x0, y0) = (x0.min(x), y0.min(y));
+            (x1, y1) = (x1.max(x), y1.max(y));
+        }
+        PdfRect {
+            x: x0,
+            y: y0,
+            width: x1 - x0,
+            height: y1 - y0,
+            page: self.page,
+        }
     }
 }
 

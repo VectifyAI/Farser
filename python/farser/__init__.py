@@ -1,4 +1,4 @@
-"""A fast PDF parser for search, written in Rust.
+"""A fast PDF parser, written in Rust: text for search, and Markdown with headings and tables.
 
 Every function takes a path or the PDF's bytes. Pages are numbered from 1.
 """
@@ -14,7 +14,7 @@ from typing import Iterable, Literal, Optional, Union
 from . import _farser
 from ._farser import FarserError
 
-__all__ = ["FarserError", "detect", "detect_and_search", "ocr_pages", "search_text"]
+__all__ = ["FarserError", "detect", "detect_and_search", "ocr_pages", "parse", "search_text"]
 __version__: str = _farser.__version__
 
 Source = Union[str, "os.PathLike[str]", bytes, bytearray, memoryview]
@@ -51,6 +51,26 @@ def _find_runtimes() -> None:
         name = {"win32": "pdfium.dll", "darwin": "libpdfium.dylib"}.get(sys.platform, "libpdfium.so")
         if raw and (raw / name).is_file():
             os.environ["PDFIUM_LIB_PATH"] = str(raw / name)
+
+
+def parse(
+    source: Source,
+    *,
+    password: Optional[str] = None,
+    ocr: Optional[Model] = None,
+    ocr_dpi: float = 150.0,
+) -> dict:
+    """The document as Markdown, with tables and headings in place. With `ocr` ("tiny" or
+    "small"), pages without trustworthy text, such as scans, are read by OCR with that model;
+    the model is downloaded on first use.
+
+    A dict: title (None when none is recognized), markdown (the whole document), headings (each
+    page and title, in order, without levels), and pages (each page, markdown, needs_ocr when
+    its text is missing or unreliable and was not OCR'd, ocr_reasons, and source: "native",
+    "ocr" or "both")."""
+    if ocr is not None:
+        _find_runtimes()
+    return _farser.parse(_bytes(source), password=password, ocr=ocr, ocr_dpi=ocr_dpi)
 
 
 def search_text(

@@ -404,6 +404,18 @@ impl OarOcrEngine {
         Ok(detections)
     }
 
+    /// The result for a page there is nothing to read on.
+    pub(crate) fn nothing_read(&self, page_number: u32) -> OcrPage {
+        OcrPage {
+            page_number,
+            spans: Vec::new(),
+            mean_confidence: None,
+            model: self.model.clone(),
+            processing_time_ms: 0,
+            warnings: Vec::new(),
+        }
+    }
+
     /// An idle worker, waiting for one when every worker holds a page.
     /// Read one page with `worker`, a worker taken with [`Self::take_worker`].
     pub(crate) fn recognize_with(

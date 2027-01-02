@@ -43,13 +43,26 @@ pub(crate) fn ocr_pages(
     dpi: f32,
     model: OcrModel,
 ) -> Result<Vec<Page>, String> {
+    read_pages(bytes, pages, password, dpi, model, to_page)
+}
+
+/// [`ocr_pages`], with `take` making what it likes of each page's lines while
+/// the page's bitmap is still there.
+pub(crate) fn read_pages<T: Send>(
+    bytes: &[u8],
+    pages: &[u32],
+    password: Option<&str>,
+    dpi: f32,
+    model: OcrModel,
+    take: impl Fn(&RenderedPage, OcrPage) -> T + Sync,
+) -> Result<Vec<T>, String> {
     let ocr_options = OcrOptions::new().mode(OcrMode::Force);
     let engine = engine(&ocr_options, model)?;
     let renderer = renderer()?;
     let render = RenderOptions::new()
         .dpi(dpi)
         .pixel_format(RenderPixelFormat::Rgb8);
-    let read: Vec<Mutex<Option<Result<Page, String>>>> =
+    let read: Vec<Mutex<Option<Result<T, String>>>> =
         pages.iter().map(|_| Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);
     let threads = pages.len().min(engine.worker_count()).max(1);
@@ -68,6 +81,7 @@ pub(crate) fn ocr_pages(
                     password,
                     &render,
                     &ocr_options,
+                    &take,
                 );
                 engine.return_worker(worker);
                 *read[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
@@ -84,7 +98,7 @@ pub(crate) fn ocr_pages(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn read_page(
+fn read_page<T>(
     renderer: &PdfiumRenderer,
     engine: &OarOcrEngine,
     worker: usize,
@@ -93,16 +107,36 @@ fn read_page(
     password: Option<&str>,
     render: &RenderOptions,
     ocr_options: &OcrOptions,
-) -> Result<Page, String> {
+    take: &impl Fn(&RenderedPage, OcrPage) -> T,
+) -> Result<T, String> {
     let rendered = renderer
         .render_pages(bytes, &[page], password, render)
         .map_err(|e| format!("OCR render: {e}"))?
         .pop()
         .ok_or_else(|| format!("OCR render: page {page} missing"))?;
-    let ocr = engine
-        .recognize_with(&rendered, ocr_options, worker)
-        .map_err(|e| format!("OCR: {e}"))?;
-    Ok(to_page(&rendered, ocr))
+    let ocr = if is_blank(&rendered) {
+        engine.nothing_read(page)
+    } else {
+        engine
+            .recognize_with(&rendered, ocr_options, worker)
+            .map_err(|e| format!("OCR: {e}"))?
+    };
+    Ok(take(&rendered, ocr))
+}
+
+/// Whether the page is one flat colour, as a page left blank is.
+fn is_blank(rendered: &RenderedPage) -> bool {
+    let depth = rendered.format().bytes_per_pixel();
+    let width = rendered.width() as usize * depth;
+    let pixels = rendered.pixels();
+    let Some(first) = pixels.get(..depth) else {
+        return true;
+    };
+    pixels.chunks(rendered.stride()).all(|row| {
+        row[..width.min(row.len())]
+            .chunks_exact(depth)
+            .all(|pixel| pixel.iter().zip(first).all(|(a, b)| a.abs_diff(*b) <= 3))
+    })
 }
 
 /// One page's OCR lines as items in the rendered page's frame.

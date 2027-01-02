@@ -2,6 +2,12 @@ __version__: str
 
 class FarserError(Exception): ...
 
+def parse(
+    data: bytes,
+    password: str | None = None,
+    ocr: str | None = None,
+    ocr_dpi: float = 150.0,
+) -> dict: ...
 def search_text(
     data: bytes,
     pages: list[int] | None = None,

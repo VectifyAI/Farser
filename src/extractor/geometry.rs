@@ -8,10 +8,8 @@
 ///
 /// A page whose text mostly runs vertically is re-based so its dominant runs
 /// read left-to-right: the items' `x`/`y`/`width`/`height` and `rotation`
-/// are then expressed in the turned frame, not in page coordinates. Region
-/// boxes given in page coordinates must be turned the same way —
-/// `collect_text_in_region_in_frame` does that, and
-/// `extract_text_with_positions_and_rotations_mem` reports each page's turn.
+/// are then expressed in the turned frame, not in page coordinates.
+/// Boxes given in page coordinates must be turned the same way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageRotation {
     /// Text reads along +x; coordinates are plain page coordinates.

@@ -30,7 +30,8 @@
 //! object-stream parser, and the loaded document takes the result (see
 //! [`recover_referenced_bboxes_in_object_streams`]).
 
-use std::collections::{BTreeMap, HashSet};
+use crate::fast::HashSet;
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 use lopdf::xref::XrefEntry;
@@ -1023,6 +1024,105 @@ mod tests {
         ];
         all.extend(objects.iter().map(|object| object.to_string()));
         assemble(&all)
+    }
+
+    /// The same page, with the form's box an indirect array object kept in
+    /// an object stream (as a cross-reference stream describes), so that
+    /// the numerals sit in the stream's decoded bytes rather than the file.
+    fn pdf_with_boxed_array_in_object_stream(bbox: &str) -> Vec<u8> {
+        let form = format!(
+            "<< /Type /XObject /Subtype /Form /BBox 7 0 R /Resources << /Font << /F1 5 0 R >> >> /Length {} >>\nstream\n{TEXT}\nendstream",
+            TEXT.len()
+        );
+        let member = format!("[ {bbox} ]");
+        let header = "7 0\n";
+        let object_stream = format!(
+            "<< /Type /ObjStm /N 1 /First {} /Length {} >>\nstream\n{header}{member}\nendstream",
+            header.len(),
+            header.len() + member.len()
+        );
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> \
+             /XObject << /Fm1 6 0 R >> >> /Contents 4 0 R >>"
+                .to_string(),
+            "<< /Length 35 >>\nstream\nq Q q 0 0 612 792 re W n /Fm1 Do Q\nendstream".to_string(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string(),
+            form,
+        ];
+        let mut pdf = b"%PDF-1.5\n".to_vec();
+        let mut offsets = Vec::new();
+        for (index, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{} 0 obj\n{body}\nendobj\n", index + 1).as_bytes());
+        }
+        let container_offset = pdf.len();
+        pdf.extend_from_slice(format!("8 0 obj\n{object_stream}\nendobj\n").as_bytes());
+        let xref_offset = pdf.len();
+        // Rows of `/W [1 4 2]`: object 7 is member 0 of object stream 8.
+        let mut rows: Vec<u8> = Vec::new();
+        let mut row = |kind: u8, field2: u32, field3: u16| {
+            rows.push(kind);
+            rows.extend_from_slice(&field2.to_be_bytes());
+            rows.extend_from_slice(&field3.to_be_bytes());
+        };
+        row(0, 0, 0xffff);
+        for offset in &offsets {
+            row(1, *offset as u32, 0);
+        }
+        row(2, 8, 0);
+        row(1, container_offset as u32, 0);
+        row(1, xref_offset as u32, 0);
+        pdf.extend_from_slice(
+            format!(
+                "9 0 obj\n<< /Type /XRef /Size 10 /W [1 4 2] /Root 1 0 R /Length {} >>\nstream\n",
+                rows.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&rows);
+        pdf.extend_from_slice(
+            format!("\nendstream\nendobj\nstartxref\n{xref_offset}\n%%EOF\n").as_bytes(),
+        );
+        pdf
+    }
+
+    #[test]
+    fn a_referenced_box_in_an_object_stream_is_recovered_into_the_document() {
+        let bytes = pdf_with_boxed_array_in_object_stream(&unbounded());
+        let mut doc = Document::load_mem(&bytes).unwrap();
+        assert!(doc.get_object((6, 0)).is_ok(), "the form itself loads");
+        assert!(
+            doc.get_object((7, 0)).is_err(),
+            "the array with numerals no parser holds does not"
+        );
+        // The file's bytes hold nothing to rewrite: the numerals are not
+        // in an unloaded top-level object.
+        assert!(saturate_overlong_bbox_numerals(&bytes, &doc).is_none());
+
+        let count = recover_referenced_bboxes_in_object_streams(&mut doc);
+        assert_eq!(count, 4);
+        let extent = i64::from(UNCLIPPED_FORM_BBOX_EXTENT);
+        let recovered: Vec<i64> = doc
+            .get_object((7, 0))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n.as_i64().unwrap())
+            .collect();
+        assert_eq!(recovered, vec![-extent, -extent, extent, extent]);
+        assert_eq!(
+            recover_referenced_bboxes_in_object_streams(&mut doc),
+            0,
+            "nothing is left to recover"
+        );
+        // An array that parses is left where it is, with nothing to count.
+        let bytes = pdf_with_boxed_array_in_object_stream("0 0 612 792");
+        let mut doc = Document::load_mem(&bytes).unwrap();
+        assert!(doc.get_object((7, 0)).is_ok());
+        assert_eq!(recover_referenced_bboxes_in_object_streams(&mut doc), 0);
     }
 
     #[test]

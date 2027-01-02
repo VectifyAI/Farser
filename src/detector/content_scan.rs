@@ -21,10 +21,10 @@ use super::{
     preceding_operand_closer,
 };
 use crate::extractor::{visible_page_box, PageBox};
+use crate::fast::{HashMap, HashSet};
 use lopdf::{Document, Object, ObjectId};
 use std::borrow::Cow;
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 /// The share of the page area the images a page's content draws must
@@ -131,8 +131,8 @@ pub(super) fn page_executed_content(doc: &Document, page_id: ObjectId) -> Execut
     scan_page(
         doc,
         page_id,
-        &mut HashSet::new(),
-        &mut HashSet::new(),
+        &mut HashSet::default(),
+        &mut HashSet::default(),
         &mut bytes_left,
     )
     .0
@@ -502,7 +502,7 @@ impl<'a> ContentScanState<'a> {
             fill_paints_image: false,
             stroke_paints_image: false,
             follow_patterns: true,
-            pattern_verdicts: HashMap::new(),
+            pattern_verdicts: HashMap::default(),
             drew_image: false,
             drew_image_on_page: false,
             clip_text: Vec::new(),
@@ -527,9 +527,9 @@ impl<'a> ContentScanState<'a> {
             page_bytes_left: page_content_bytes_budget(),
             page_bytes_exceeded: false,
             incomplete: false,
-            form_content: HashMap::new(),
+            form_content: HashMap::default(),
             form_content_bytes: 0,
-            decoded_form_sizes: HashMap::new(),
+            decoded_form_sizes: HashMap::default(),
             page_content_bytes: 0,
         }
     }
@@ -849,8 +849,8 @@ impl<'a> ContentScanState<'a> {
                 cell_state.page_bytes_exceeded = self.page_bytes_exceeded;
                 scan_content_stream(
                     &content,
-                    &mut HashSet::new(),
-                    &mut HashSet::new(),
+                    &mut HashSet::default(),
+                    &mut HashSet::default(),
                     &mut cell_state,
                     &cell_resources,
                 );
@@ -968,8 +968,8 @@ impl<'a> ContentScanState<'a> {
                 scan_masked_content(
                     &content.content,
                     &content.masked,
-                    &mut HashSet::new(),
-                    &mut HashSet::new(),
+                    &mut HashSet::default(),
+                    &mut HashSet::default(),
                     self,
                     &resources,
                 );

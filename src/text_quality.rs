@@ -9,8 +9,7 @@
 //! - **Markdown-level** ([`detect_encoding_issues`], [`is_garbage_text`],
 //!   [`is_cid_garbage`]) run on a page's final markdown string. Used as a
 //!   backstop on the region-extraction and whole-document paths.
-//! - **Item/span-level** ([`analyze_text_quality`],
-//!   [`region_items_have_decoding_issue`]) run on individual `TextItem`s and
+//! - **Item/span-level** ([`analyze_text_quality`]) run on individual `TextItem`s and
 //!   accumulate per-page evidence, so localized garbled spans on an otherwise
 //!   clean page are caught without a single span having to condemn the page.
 //!
@@ -39,7 +38,7 @@ use std::collections::BTreeMap;
 ///      used as trailing/leading separators, 20+ is far beyond normal financial text).
 pub(crate) fn detect_encoding_issues(markdown: &str) -> bool {
     // Heuristic 1: U+FFFD replacement characters
-    if markdown.contains('\u{FFFD}') {
+    if crate::text_quality::has_undecoded(markdown) {
         return true;
     }
 
@@ -245,7 +244,107 @@ enum TextSpanIssueKind {
     Strong,
 }
 
+/// Whether a string holds U+FFFD. Asked of every decoded character, so the
+/// first byte is looked for before the whole character.
+#[inline]
+pub(crate) fn has_undecoded(s: impl AsRef<str>) -> bool {
+    let s = s.as_ref();
+    s.len() >= 3 && s.as_bytes().contains(&0xEF) && s.contains('\u{FFFD}')
+}
+
+/// Whether most of a page's text reads as words: the share of its characters,
+/// digits and usual punctuation aside, that stand in words of plausible shape.
+/// A page is judged as a whole, so one odd span does not condemn it.
+pub(crate) fn mostly_readable<'a>(texts: impl Iterator<Item = &'a str>) -> bool {
+    const MIN_SHARE: f32 = 0.25;
+    const MIN_CHARS: usize = 30;
+    fn cjk(c: char) -> bool {
+        matches!(c as u32, 0x3040..=0x30FF | 0x3400..=0x9FFF | 0xAC00..=0xD7AF)
+    }
+    fn wordlike(w: &[char]) -> bool {
+        if w.iter().all(|&c| cjk(c)) {
+            return true;
+        }
+        if w.len() < 3 {
+            return false;
+        }
+        let latin = |c: char| c.is_ascii_alphabetic() || ('\u{C0}'..='\u{24F}').contains(&c);
+        if !w.iter().all(|&c| latin(c)) {
+            // Other scripts: one script, no Latin mixed in.
+            return w.iter().all(|&c| matches!(c as u32, 0x370..=0x5FF))
+                || w.iter().all(|&c| matches!(c as u32, 0x600..=0x6FF))
+                || w.iter().all(|&c| matches!(c as u32, 0x900..=0xDFF))
+                || w.iter().all(|&c| matches!(c as u32, 0xE00..=0xE7F));
+        }
+        let case = w[1..].iter().all(|c| c.is_lowercase()) || w.iter().all(|c| c.is_uppercase());
+        case && w.iter().any(|&c| {
+            "aeiouy".contains(c.to_ascii_lowercase()) || (!c.is_ascii() && c.is_alphabetic())
+        }) && w.iter().filter(|c| !c.is_ascii()).count() * 2 <= w.len()
+    }
+    let (mut good, mut counted, mut undecoded) = (0usize, 0usize, 0usize);
+    // Shifted letters still have the shape of words: their statistics tell.
+    let mut cipher = CipherGarbleStats::default();
+    let mut word: Vec<char> = Vec::new();
+    for text in texts {
+        cipher.add_text(text);
+        for c in text.chars().chain(std::iter::once(' ')) {
+            if c.is_alphabetic() {
+                word.push(c);
+                continue;
+            }
+            counted += word.len();
+            if !word.is_empty() && wordlike(&word) {
+                good += word.len()
+            }
+            word.clear();
+            if c.is_whitespace() || c.is_numeric() || ".\u{2026}\u{b7},()-\u{2013}$%:/_".contains(c)
+            {
+                continue;
+            }
+            counted += 1;
+            if c == '\u{fffd}' || c.is_control() || is_private_use_char(c) {
+                undecoded += 1
+            }
+        }
+    }
+    if cipher.looks_garbled() {
+        return false;
+    }
+    if counted < MIN_CHARS {
+        return undecoded == 0 && counted > 0;
+    }
+    good as f32 >= counted as f32 * MIN_SHARE
+}
+
+/// Which pages' text was decoded wrong. A page is condemned only when most of
+/// it is: one odd span on a page that reads as words is left in place.
 pub(crate) fn analyze_text_quality(items: &[TextItem]) -> TextQualityReport {
+    use rayon::prelude::*;
+    let pages: Vec<&[TextItem]> = items.chunk_by(|a, b| a.page == b.page).collect();
+    let distinct: std::collections::BTreeSet<u32> = pages.iter().map(|page| page[0].page).collect();
+    let mut pages_needing_ocr: Vec<u32> = if distinct.len() == pages.len() {
+        pages
+            .par_iter()
+            .flat_map_iter(|page| suspect_pages(page))
+            .collect()
+    } else {
+        suspect_pages(items)
+    };
+    pages_needing_ocr.retain(|&page| {
+        !mostly_readable(
+            items
+                .iter()
+                .filter(|item| {
+                    item.page == page && matches!(item.item_type, crate::types::ItemType::Text)
+                })
+                .map(|item| item.text.as_str()),
+        )
+    });
+    TextQualityReport { pages_needing_ocr }
+}
+
+/// Pages with any sign of text decoded wrong.
+fn suspect_pages(items: &[TextItem]) -> Vec<u32> {
     let mut reasons_by_page = BTreeMap::new();
     let mut evidence_by_page = BTreeMap::<u32, PageTextQualityEvidence>::new();
 
@@ -291,7 +390,7 @@ pub(crate) fn analyze_text_quality(items: &[TextItem]) -> TextQualityReport {
     }
 
     let pages_needing_ocr: Vec<u32> = reasons_by_page.keys().copied().collect();
-    TextQualityReport { pages_needing_ocr }
+    pages_needing_ocr
 }
 
 fn text_span_decoding_issue_kind(text: &str) -> Option<TextSpanIssueKind> {
@@ -429,7 +528,16 @@ pub(crate) fn is_garbage_text(markdown: &str) -> bool {
             run_end += 1;
         }
 
-        let is_decorative_leader = matches!(ch, '.' | '_' | '·') && run_end - i >= 3;
+        // A leader may be set with spaces between its dots (". . . ."), as
+        // LaTeX's contents pages are.
+        let mut dots = run_end - i;
+        if matches!(ch, '.' | '_' | '·') {
+            while run_end + 1 < chars.len() && chars[run_end] == ' ' && chars[run_end + 1] == ch {
+                run_end += 2;
+                dots += 1;
+            }
+        }
+        let is_decorative_leader = matches!(ch, '.' | '_' | '·') && dots >= 3;
         if !is_decorative_leader {
             for &run_ch in &chars[i..run_end] {
                 if run_ch.is_whitespace() {

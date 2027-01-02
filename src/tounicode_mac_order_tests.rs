@@ -1,6 +1,6 @@
 use super::*;
 use crate::tounicode::ToUnicodeCMap;
-use lopdf::{dictionary, Document, Stream};
+use lopdf::{dictionary, Document, Object, Stream};
 
 /// A minimal TrueType font with `head`, `hhea`, `maxp`, `hmtx`, `loca` and
 /// `glyf` but no `cmap` and no `post` names. Glyph `i` is `(outlined,
@@ -240,6 +240,68 @@ fn cid_to_gid_identity_is_absent_or_named() {
         &dictionary! { "CIDToGIDMap" => stream },
         &doc
     ));
+}
+
+/// End to end: an Identity-H CIDFontType2 with no ToUnicode whose embedded
+/// subset lost its cmap decodes through the standard order, and the same
+/// font with a CIDToGIDMap stream does not.
+#[test]
+fn identity_h_font_without_cmap_extracts_through_mac_order() {
+    // With a CIDToGIDMap stream the CIDs are not glyph IDs, so the order is
+    // not applied and today's output stands: the CIDs as Latin-1 characters.
+    for (cid_to_gid, expected) in [(None, "How many"), (Some(vec![0u8; 8]), "+RZPDQ\\")] {
+        let mut doc = Document::with_version("1.5");
+        let font_file = doc.add_object(Stream::new(
+            dictionary! {},
+            cmapless_truetype(&arial_like(&[556; 10], (false, 278))),
+        ));
+        let descriptor = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor", "FontName" => "ABCDEF+ArialMT", "Flags" => 4,
+            "FontFile2" => font_file,
+        });
+        let mut cid_font = dictionary! {
+            "Type" => "Font", "Subtype" => "CIDFontType2", "BaseFont" => "ABCDEF+ArialMT",
+            "CIDSystemInfo" => dictionary! { "Registry" => Object::string_literal("Adobe"), "Ordering" => Object::string_literal("Identity"), "Supplement" => 0 },
+            "FontDescriptor" => descriptor, "DW" => 600,
+        };
+        if let Some(map) = cid_to_gid {
+            let map_id = doc.add_object(Stream::new(dictionary! {}, map));
+            cid_font.set("CIDToGIDMap", map_id);
+        }
+        let cid_font_id = doc.add_object(cid_font);
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type0", "BaseFont" => "ABCDEF+ArialMT",
+            "Encoding" => "Identity-H", "DescendantFonts" => vec![Object::Reference(cid_font_id)],
+        });
+        let content = doc.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf 1 0 0 1 40 700 Tm <002B0052005A0003005000440051005C> Tj ET".to_vec(),
+        ));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page", "MediaBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font_id } },
+            "Contents" => content,
+        });
+        let pages_id = doc.add_object(dictionary! {
+            "Type" => "Pages", "Count" => 1, "Kids" => vec![Object::Reference(page_id)],
+        });
+        doc.get_object_mut(page_id)
+            .unwrap()
+            .as_dict_mut()
+            .unwrap()
+            .set("Parent", pages_id);
+        let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        let text: String = crate::extractor::extract_text_with_positions_mem(&bytes)
+            .unwrap()
+            .into_iter()
+            .map(|item| item.text)
+            .collect::<Vec<_>>()
+            .join("|");
+        assert_eq!(text, expected, "CIDToGIDMap stream case");
+    }
 }
 
 #[test]
