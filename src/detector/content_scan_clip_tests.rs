@@ -164,7 +164,8 @@ fn clip_only_text_shows_only_where_paint_lands_on_it() {
         ),
     );
     let analysis = analyze_page_content(&doc, page_id);
-    assert!(!analysis.has_invisible_text_layer);
+    // Shown, those are still few beside the rest.
+    assert!(analysis.has_invisible_text_layer);
     assert_eq!(
         (
             analysis.executed_text_operator_count,

@@ -80,8 +80,8 @@ pub const OCR_REASON_NO_TEXT: &str = "no_text";
 /// rather than real text operators, so it cannot be extracted as characters.
 pub const OCR_REASON_VECTOR_TEXT: &str = "vector_text";
 
-/// OCR reason: every text-showing operator on the page leaves nothing to
-/// see — text render mode 3 (invisible), or mode 7 (clip only) with
+/// OCR reason: the text-showing operators on the page, but for a few such as
+/// a stamp's, leave nothing to see — text render mode 3 (invisible), or mode 7 (clip only) with
 /// nothing painted through the clip — while an image covers at least half
 /// of the page: a scan carrying a text layer nobody sees. What that layer
 /// says is not what the page shows, so the page is read from its raster.

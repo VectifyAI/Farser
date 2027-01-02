@@ -371,6 +371,7 @@ fn a_form_s_bbox_clips_what_it_draws() {
 
 #[test]
 fn an_exhausted_form_budget_leaves_the_page_unflagged() {
+    let visible = format!("BT /F1 10 Tf 0 Tr 72 700 Td {}ET", "(c) Tj ".repeat(100));
     let (mut doc, page_id, content_id) = synthetic_page(
         true,
         false,
@@ -381,7 +382,7 @@ fn an_exhausted_form_budget_leaves_the_page_unflagged() {
             },
             TestForm {
                 name: "FmText",
-                content: "BT /F1 10 Tf 0 Tr 72 700 Td (c) Tj ET",
+                content: &visible,
                 ..PAGE_FORM
             },
         ],
@@ -398,7 +399,7 @@ fn an_exhausted_form_budget_leaves_the_page_unflagged() {
     // and the page is no hidden layer.
     set_page_content(&mut doc, content_id, &page_with(FORM_INVOCATIONS_MAX - 1));
     let analysis = analyze_page_content(&doc, page_id);
-    assert_eq!(analysis.executed_text_operator_count, 121);
+    assert_eq!(analysis.executed_text_operator_count, 220);
     assert!(!analysis.has_invisible_text_layer);
 
     // One invocation more and the last form goes unread: the page's
@@ -665,16 +666,17 @@ fn invisible_layer_inside_a_form_xobject_is_followed() {
     assert_eq!(analysis.invisible_text_operator_count, 120);
     assert!(analysis.has_invisible_text_layer);
 
-    // The form's mode does not reach a caption the page paints itself.
+    // The form's mode does not reach a caption the page paints itself; the
+    // rest is a hidden layer all the same.
     let (doc, page_id) = layered_scan_page(true, Some(3), true, Some("Figure 1"));
     let analysis = analyze_page_content(&doc, page_id);
     assert_eq!(analysis.executed_text_operator_count, 121);
     assert_eq!(analysis.invisible_text_operator_count, 120);
-    assert!(!analysis.has_invisible_text_layer);
+    assert!(analysis.has_invisible_text_layer);
 }
 
 #[test]
-fn painted_layer_caption_no_image_or_image_alone_is_not_an_invisible_layer() {
+fn painted_layer_no_image_or_image_alone_is_not_an_invisible_layer() {
     // The same layer painted (mode 0) is a text page over an image.
     let (doc, page_id) = layered_scan_page(true, Some(0), false, None);
     let analysis = analyze_page_content(&doc, page_id);
@@ -683,12 +685,12 @@ fn painted_layer_caption_no_image_or_image_alone_is_not_an_invisible_layer() {
     assert!(!analysis.has_invisible_text_layer);
     assert!(!page_ocr_signals(&doc, page_id).has_invisible_text_layer);
 
-    // One visible caption over the image: the page shows text of its own.
+    // One visible caption, as a stamp's, over the image: still a scan.
     let (doc, page_id) = layered_scan_page(true, Some(3), false, Some("Figure 1"));
     let analysis = analyze_page_content(&doc, page_id);
     assert_eq!(analysis.executed_text_operator_count, 121);
     assert_eq!(analysis.invisible_text_operator_count, 120);
-    assert!(!analysis.has_invisible_text_layer);
+    assert!(analysis.has_invisible_text_layer);
 
     // Invisible text with no image under it is not a scan.
     let (doc, page_id) = layered_scan_page(false, Some(3), false, None);

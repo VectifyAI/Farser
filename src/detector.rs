@@ -642,8 +642,8 @@ pub(crate) struct PageAnalysis {
     /// their pixel size. Images bound in resources but never drawn do not
     /// count.
     has_covering_image: bool,
-    /// Whether every text-showing operator the page executes is invisible
-    /// while images cover the page: a scan carrying a text layer nobody
+    /// Whether the text-showing operators the page executes are invisible,
+    /// but for a few such as a stamp's, while images cover the page: a scan carrying a text layer nobody
     /// sees. What the layer says is not what the page shows, so the page
     /// is read from its raster.
     has_invisible_text_layer: bool,
@@ -1010,8 +1010,8 @@ fn analyze_page_content(doc: &Document, page_id: ObjectId) -> PageAnalysis {
     // whatever is bound and has no say here.
     let has_covering_image = executed.covers_page;
 
-    // A page whose every executed text-showing operator left nothing to
-    // see while images cover it shows the raster alone; the text layer
+    // A page whose executed text-showing operators left nothing to see, but
+    // for a few, while images cover it shows the raster; the text layer
     // describes the raster rather than being the page's content.
     let executed_text_ops = executed.text_ops;
     let hidden_text_ops = executed.hidden_text_ops;
@@ -2492,8 +2492,8 @@ pub(crate) struct PageOcrSignals {
     pub(crate) template_image_needs_ocr: bool,
     /// The page's text is drawn as vector outlines.
     pub(crate) has_vector_text: bool,
-    /// Every text-showing operator on the page is invisible while an image
-    /// covers the page.
+    /// The text-showing operators on the page are invisible, but for a few
+    /// such as a stamp's, while an image covers the page.
     pub(crate) has_invisible_text_layer: bool,
 }
 

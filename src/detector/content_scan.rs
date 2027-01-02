@@ -49,8 +49,8 @@ pub(super) struct ExecutedContent {
     /// Whether the images drawn cover at least
     /// `COVERING_IMAGE_MIN_PAGE_FRACTION` of the visible page box.
     pub(super) covers_page: bool,
-    /// Whether every text-showing operator executed left nothing to see
-    /// while the images drawn cover the page — and nothing went unread
+    /// Whether the text-showing operators executed left nothing to see, but
+    /// for a few, while the images drawn cover the page — and nothing went unread
     /// that could say otherwise.
     pub(super) shows_only_a_hidden_text_layer: bool,
     /// Bytes of form and pattern-cell content executed.
@@ -1102,15 +1102,15 @@ impl<'a> ContentScanState<'a> {
         self.covered_image_area() >= COVERING_IMAGE_MIN_PAGE_FRACTION * self.page.area()
     }
 
-    /// Whether every text-showing operator executed left nothing to see
-    /// while the images drawn cover the page — the raster is all the page
-    /// shows, and the text layer describes it rather than being its
-    /// content — and nothing went unread that could say otherwise.
+    /// Whether the text-showing operators executed left nothing to see, but
+    /// for a few, while the images drawn cover the page — the raster is what
+    /// the page shows, and the text layer describes it rather than being its
+    /// content — and nothing went unread that could say otherwise. The few
+    /// are what is printed over a scan later: a library's stamp, a court's
+    /// docket line.
     fn shows_only_a_hidden_text_layer(&self) -> bool {
-        !self.incomplete
-            && self.executed_text_ops > 0
-            && self.executed_hidden_text_ops == self.executed_text_ops
-            && self.covers_page()
+        let visible = self.executed_text_ops - self.executed_hidden_text_ops;
+        !self.incomplete && visible * 2 < self.executed_hidden_text_ops && self.covers_page()
     }
 
     /// What the content executed, for the classification rule.

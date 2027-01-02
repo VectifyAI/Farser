@@ -82,6 +82,72 @@ fn a_scan_says_it_needs_ocr() {
     assert_eq!(doc.pages[0].source, TextSource::Native);
 }
 
+/// A page with a line of visible text over an image of the whole page, and
+/// `hidden` lines of invisible text.
+fn stamped_scan(hidden: usize) -> Vec<u8> {
+    use lopdf::{dictionary, Document, Object, Stream};
+    let mut content = String::from(
+        "q 612 0 0 792 0 0 cm /Im1 Do Q\nBT /F1 9 Tf 0 Tr 72 30 Td (Downloaded by guest) Tj ET\n",
+    );
+    for line in 0..hidden {
+        let y = 720 - 14 * line;
+        content +=
+            &format!("BT /F1 11 Tf 3 Tr 72 {y} Td (Sentence {line} of the article.) Tj ET\n");
+    }
+    let mut doc = Document::with_version("1.5");
+    let pages = doc.new_object_id();
+    let font = doc.add_object(dictionary! {
+        "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica",
+        "Encoding" => "WinAnsiEncoding",
+    });
+    let image = doc.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject", "Subtype" => "Image", "Width" => 1, "Height" => 1,
+            "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8,
+        },
+        vec![255],
+    ));
+    let content = doc.add_object(Stream::new(dictionary! {}, content.into_bytes()));
+    let page = doc.add_object(dictionary! {
+        "Type" => "Page", "Parent" => pages, "Contents" => content,
+        "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        "Resources" => dictionary! {
+            "Font" => dictionary! { "F1" => font },
+            "XObject" => dictionary! { "Im1" => image },
+        },
+    });
+    doc.objects.insert(
+        pages,
+        Object::Dictionary(dictionary! {
+            "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1,
+        }),
+    );
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    doc.trailer.set("Root", catalog);
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    bytes
+}
+
+#[test]
+fn a_scan_with_a_stamp_needs_ocr() {
+    let read = |hidden| {
+        let options = ParseOptions::default();
+        parse_mem(&stamped_scan(hidden), None, &options)
+            .unwrap()
+            .pages
+            .remove(0)
+    };
+    let scan = read(20);
+    assert!(scan.needs_ocr);
+    assert_eq!(scan.ocr_reasons, ["invisible_text_layer"]);
+    // Its text is what the page shows as text, not the layer.
+    assert!(scan.markdown.contains("Downloaded by guest"));
+    assert!(!scan.markdown.contains("Sentence"));
+    // An invisible line or two beside the visible text are no such layer.
+    assert!(!read(2).needs_ocr);
+}
+
 #[cfg(not(feature = "ocr"))]
 #[test]
 fn ocr_without_the_feature_is_an_error() {
