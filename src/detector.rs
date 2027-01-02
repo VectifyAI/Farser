@@ -5,9 +5,10 @@
 //! all objects.
 
 use crate::extractor::MAX_FORM_XOBJECT_DEPTH;
+use crate::fast::{HashMap, HashSet};
 use crate::PdfError;
 use lopdf::{Document, Object, ObjectId};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::path::Path;
 
 mod content_geometry;
@@ -216,7 +217,7 @@ pub(crate) fn detect_from_document_keeping_analyses(
     let mut pages_with_vector_text = 0u32;
     let mut total_text_ops = 0u32;
     // Cache Phase 1 results to avoid re-analyzing sampled pages in Phase 2
-    let mut analysis_cache: HashMap<u32, PageAnalysis> = HashMap::new();
+    let mut analysis_cache: HashMap<u32, PageAnalysis> = HashMap::default();
     let mut pages_actually_sampled = 0u32;
     // Pages read whose form content ran past the scan's byte budget.
     let mut pages_past_form_budget = 0u32;
@@ -226,7 +227,7 @@ pub(crate) fn detect_from_document_keeping_analyses(
     // order as before. A scan that may stop early analyzes as it goes instead.
     #[cfg(not(target_arch = "wasm32"))]
     let mut analyzed: HashMap<u32, PageAnalysis> = if allow_early_exit {
-        HashMap::new()
+        HashMap::default()
     } else {
         use rayon::prelude::*;
         sample_indices
@@ -239,7 +240,7 @@ pub(crate) fn detect_from_document_keeping_analyses(
             .collect()
     };
     #[cfg(target_arch = "wasm32")]
-    let mut analyzed: HashMap<u32, PageAnalysis> = HashMap::new();
+    let mut analyzed: HashMap<u32, PageAnalysis> = HashMap::default();
 
     for page_num in &sample_indices {
         if let Some(&page_id) = pages.get(page_num) {
@@ -482,7 +483,7 @@ pub(crate) fn detect_from_document_keeping_analyses(
     // Check uncached pages too (when not all pages were sampled).
     // Use analyze_page_content to get usage-based font checks (P1 + P2 fix).
     // The pages that stay unflagged are kept apart, for extraction only.
-    let mut unflagged: HashMap<u32, PageAnalysis> = HashMap::new();
+    let mut unflagged: HashMap<u32, PageAnalysis> = HashMap::default();
     if pages_needing_ocr.len() < total_pages as usize {
         let unchecked: Vec<u32> = (1..=total_pages)
             .filter(|page_num| {
@@ -908,15 +909,15 @@ fn analyze_pages(
 /// Analyze a page's content stream for text operators and images
 fn analyze_page_content(doc: &Document, page_id: ObjectId) -> PageAnalysis {
     let mut counts = ContentCounts::default();
-    let mut all_unique_chars: HashSet<u8> = HashSet::new();
+    let mut all_unique_chars: HashSet<u8> = HashSet::default();
     // Collect font ObjectIds (not names) to avoid cross-scope name collisions.
     // Each content stream resolves its Tf font names against its own resource
     // dictionary, producing the correct underlying font ObjectId.
-    let mut used_font_ids: HashSet<ObjectId> = HashSet::new();
+    let mut used_font_ids: HashSet<ObjectId> = HashSet::default();
 
     // Build font map keyed by ObjectId: collects FontInfo for all fonts from
     // page-level Resources + Form XObject Resources.
-    let mut font_map: HashMap<ObjectId, FontInfo> = HashMap::new();
+    let mut font_map: HashMap<ObjectId, FontInfo> = HashMap::default();
 
     // We need the page's resource dict to resolve font names from page content.
     // get_page_resources returns (Option<&Dictionary>, Vec<ObjectId>) for
@@ -930,7 +931,7 @@ fn analyze_page_content(doc: &Document, page_id: ObjectId) -> PageAnalysis {
 
     // The page's content streams, read as one and followed through `Do`
     // (see `content_scan`), with the raw font names they use.
-    let mut page_font_names: HashSet<Vec<u8>> = HashSet::new();
+    let mut page_font_names: HashSet<Vec<u8>> = HashSet::default();
     let (executed, page_counts, scanned_forms) = content_scan::scan_page_content(
         doc,
         page_id,
@@ -958,7 +959,7 @@ fn analyze_page_content(doc: &Document, page_id: ObjectId) -> PageAnalysis {
     // remaining page byte budget.
     let mut content_decode_truncated = executed.page_bytes_exceeded;
     if let Some((resource_dict, resource_ids)) = page_resources {
-        let mut visited = HashMap::new();
+        let mut visited = HashMap::default();
         if let Some(resources) = resource_dict {
             collect_fonts_from_resource_dict(doc, resources, &mut font_map);
             counts.add(scan_xobjects_in_resources(
@@ -1059,7 +1060,7 @@ fn analyze_page_content(doc: &Document, page_id: ObjectId) -> PageAnalysis {
     // so budget-limited fallback reads are deterministic across runs.
     let mut sorted_font_ids: Vec<ObjectId> = used_font_ids.iter().copied().collect();
     sorted_font_ids.sort_unstable();
-    let mut font_fallback_cache: HashMap<ObjectId, IdentityHFallback> = HashMap::new();
+    let mut font_fallback_cache: HashMap<ObjectId, IdentityHFallback> = HashMap::default();
     let has_identity_h_no_tounicode = text_ops > 0
         && used_fonts_have_identity_h_no_tounicode(
             &sorted_font_ids,
@@ -1371,10 +1372,10 @@ fn decoded_text_counts_with_budget(
         scope: page_scope,
         font: None,
     }]);
-    let mut visited: HashSet<ObjectId> = HashSet::new();
+    let mut visited: HashSet<ObjectId> = HashSet::default();
     let mut counts = DecodedTextCounts::default();
-    let mut seen: HashSet<char> = HashSet::new();
-    let mut decoders: HashMap<ObjectId, Option<Rc<FontDecoder>>> = HashMap::new();
+    let mut seen: HashSet<char> = HashSet::default();
+    let mut decoders: HashMap<ObjectId, Option<Rc<FontDecoder>>> = HashMap::default();
     while let Some(Invocation {
         source,
         scope: invoking_scope,
@@ -2017,7 +2018,7 @@ fn scan_xobjects_in_resources<'a>(
                         // the text and font tallies always have been; what the
                         // page executes is followed from its own content, so
                         // this scan follows no `Do`.
-                        let mut xobj_font_names: HashSet<Vec<u8>> = HashSet::new();
+                        let mut xobj_font_names: HashSet<Vec<u8>> = HashSet::default();
                         let own_resources: Vec<&lopdf::Dictionary> =
                             content_resources::stream_resources(doc, stream)
                                 .into_iter()
@@ -2337,7 +2338,7 @@ pub(crate) fn analyze_page_images(doc: &Document, page_id: ObjectId) -> (bool, u
     let mut has_images = false;
     let mut total_area: u64 = 0;
     let mut has_template_image = false;
-    let mut visited: HashMap<ObjectId, u8> = HashMap::new();
+    let mut visited: HashMap<ObjectId, u8> = HashMap::default();
 
     if let Ok(page_dict) = doc.get_dictionary(page_id) {
         let resources = match page_dict.get(b"Resources") {
@@ -2802,12 +2803,12 @@ mod tests {
 
     #[test]
     fn test_scan_content_operators() {
-        let mut uchars = HashSet::new();
+        let mut uchars = HashSet::default();
 
         // Sample PDF content stream with text operators
         let content = b"BT /F1 12 Tf 100 700 Td (Hello World) Tj ET";
         let (ops, imgs, _, _) =
-            scan_content_for_text_operators(content, &mut uchars, &mut HashSet::new());
+            scan_content_for_text_operators(content, &mut uchars, &mut HashSet::default());
         assert_eq!(ops, 1);
         assert_eq!(imgs, 0);
         // "Hello World" without space: H, e, l, o, W, r, d = 7 unique
@@ -2817,7 +2818,7 @@ mod tests {
         uchars.clear();
         let content2 = b"BT /F1 12 Tf 100 700 Td [(H) 10 (ello)] TJ ET";
         let (ops2, _, _, _) =
-            scan_content_for_text_operators(content2, &mut uchars, &mut HashSet::new());
+            scan_content_for_text_operators(content2, &mut uchars, &mut HashSet::default());
         assert_eq!(ops2, 1);
         // H, e, l, o = 4 unique
         assert!(uchars.len() >= 4);
@@ -2827,7 +2828,7 @@ mod tests {
         uchars.clear();
         let content3 = b"q 100 0 0 100 50 700 cm /Img1 Do Q";
         let (ops3, imgs3, _, _) =
-            scan_content_for_text_operators(content3, &mut uchars, &mut HashSet::new());
+            scan_content_for_text_operators(content3, &mut uchars, &mut HashSet::default());
         assert_eq!(ops3, 0);
         assert_eq!(imgs3, 0);
     }
@@ -2837,9 +2838,9 @@ mod tests {
         // Lookback is floored at the previous Tj/TJ/Tf so later operators must
         // still see their own operands.
         let content = b"[(Hello)] TJ [(World)] TJ (More) Tj";
-        let mut uchars = HashSet::new();
+        let mut uchars = HashSet::default();
         let (ops, _, _, _) =
-            scan_content_for_text_operators(content, &mut uchars, &mut HashSet::new());
+            scan_content_for_text_operators(content, &mut uchars, &mut HashSet::default());
         assert_eq!(ops, 3);
         for &ch in b"HeloWrdM" {
             assert!(uchars.contains(&ch), "missing char {}", ch as char);
@@ -2851,9 +2852,9 @@ mod tests {
         // `Tj` followed by space inside a literal must not count as an operator
         // or pin the lookback floor; the real `Tj` still collects the string.
         let content = b"BT (Hello Tj World) Tj ET";
-        let mut uchars = HashSet::new();
+        let mut uchars = HashSet::default();
         let (ops, _, _, _) =
-            scan_content_for_text_operators(content, &mut uchars, &mut HashSet::new());
+            scan_content_for_text_operators(content, &mut uchars, &mut HashSet::default());
         assert_eq!(ops, 1);
         for &ch in b"HeloTjWrd" {
             assert!(uchars.contains(&ch), "missing char {}", ch as char);
@@ -2871,9 +2872,9 @@ mod tests {
         for _ in 0..n {
             content.extend_from_slice(b"] TJ\n");
         }
-        let mut uchars = HashSet::new();
+        let mut uchars = HashSet::default();
         let (ops, _, _, _) =
-            scan_content_for_text_operators(&content, &mut uchars, &mut HashSet::new());
+            scan_content_for_text_operators(&content, &mut uchars, &mut HashSet::default());
         assert_eq!(ops, 0);
         assert!(uchars.is_empty());
     }
@@ -2891,9 +2892,9 @@ mod tests {
         content.extend_from_slice(b"BT (x) Tj ET\n");
         content.extend_from_slice(b"BT (x) Tj ET\n");
 
-        let mut uchars = HashSet::new();
+        let mut uchars = HashSet::default();
         let (ops, imgs, _, _) =
-            scan_content_for_text_operators(&content, &mut uchars, &mut HashSet::new());
+            scan_content_for_text_operators(&content, &mut uchars, &mut HashSet::default());
         assert_eq!(ops, 3);
         assert_eq!(imgs, 0); // Do operators are not counted here
         assert_eq!(uchars.len(), 1);
@@ -2903,9 +2904,9 @@ mod tests {
     fn test_normal_text_not_image_dominated() {
         let content = b"BT /F1 12 Tf (The quick brown fox jumps over the lazy dog) Tj ET\n\
                          /Img1 Do\n/Img2 Do\n";
-        let mut uchars = HashSet::new();
+        let mut uchars = HashSet::default();
         let (ops, imgs, _, _) =
-            scan_content_for_text_operators(content, &mut uchars, &mut HashSet::new());
+            scan_content_for_text_operators(content, &mut uchars, &mut HashSet::default());
         assert_eq!(ops, 1);
         assert_eq!(imgs, 0); // Do operators not counted here
                              // Many unique chars from the sentence
@@ -2924,9 +2925,9 @@ mod tests {
         }
         content.extend_from_slice(b"f\n");
 
-        let mut uchars = HashSet::new();
+        let mut uchars = HashSet::default();
         let (text, imgs, paths, _) =
-            scan_content_for_text_operators(&content, &mut uchars, &mut HashSet::new());
+            scan_content_for_text_operators(&content, &mut uchars, &mut HashSet::default());
         assert_eq!(text, 1);
         assert_eq!(imgs, 0);
         // 500 * (m + l + c + h) + 1 f = 2001
@@ -2950,9 +2951,9 @@ mod tests {
             content.extend_from_slice(b"100 200 m 150 250 l 200 200 c h f\n");
         }
 
-        let mut uchars = HashSet::new();
+        let mut uchars = HashSet::default();
         let (text, _, paths, _) =
-            scan_content_for_text_operators(&content, &mut uchars, &mut HashSet::new());
+            scan_content_for_text_operators(&content, &mut uchars, &mut HashSet::default());
         assert_eq!(text, 20);
         assert!(paths >= 40, "expected >= 40 path ops, got {paths}");
 
@@ -3194,10 +3195,10 @@ mod tests {
 
     #[test]
     fn test_scan_content_counts_tf_operators() {
-        let mut uchars = HashSet::new();
+        let mut uchars = HashSet::default();
         let content = b"BT /F1 12 Tf (Hello) Tj /F2 10 Tf (World) Tj ET";
         let (ops, _, _, fonts) =
-            scan_content_for_text_operators(content, &mut uchars, &mut HashSet::new());
+            scan_content_for_text_operators(content, &mut uchars, &mut HashSet::default());
         assert_eq!(ops, 2);
         assert_eq!(fonts, 2);
     }
@@ -3206,12 +3207,12 @@ mod tests {
     fn test_tf_without_trailing_whitespace() {
         // Some PDFs concatenate Tf directly with the next operator's operand,
         // e.g. "25 Tf[<01>..." or "25 Tf(<text>..."
-        let mut uchars = HashSet::new();
+        let mut uchars = HashSet::default();
 
         // Tf followed by '[' (TJ array start)
         let content = b"BT /F1 25 Tf[<01>1<02>-1] TJ ET";
         let (ops, _, _, fonts) =
-            scan_content_for_text_operators(content, &mut uchars, &mut HashSet::new());
+            scan_content_for_text_operators(content, &mut uchars, &mut HashSet::default());
         assert_eq!(fonts, 1, "Tf followed by '[' should be counted");
         assert_eq!(ops, 1);
 
@@ -3219,7 +3220,7 @@ mod tests {
         uchars.clear();
         let content2 = b"BT /F1 12 Tf(Hello) Tj ET";
         let (ops2, _, _, fonts2) =
-            scan_content_for_text_operators(content2, &mut uchars, &mut HashSet::new());
+            scan_content_for_text_operators(content2, &mut uchars, &mut HashSet::default());
         assert_eq!(fonts2, 1, "Tf followed by '(' should be counted");
         assert_eq!(ops2, 1);
 
@@ -3227,7 +3228,7 @@ mod tests {
         uchars.clear();
         let content3 = b"BT /F1 12 Tf<0102> Tj ET";
         let (ops3, _, _, fonts3) =
-            scan_content_for_text_operators(content3, &mut uchars, &mut HashSet::new());
+            scan_content_for_text_operators(content3, &mut uchars, &mut HashSet::default());
         assert_eq!(fonts3, 1, "Tf followed by '<' should be counted");
         assert_eq!(ops3, 1);
 
@@ -3235,7 +3236,7 @@ mod tests {
         uchars.clear();
         let content4 = b"BT /F1 12 Tf/F2 10 Tf (x) Tj ET";
         let (_, _, _, fonts4) =
-            scan_content_for_text_operators(content4, &mut uchars, &mut HashSet::new());
+            scan_content_for_text_operators(content4, &mut uchars, &mut HashSet::default());
         assert_eq!(fonts4, 2, "Tf followed by '/' should be counted");
     }
 
@@ -3259,7 +3260,6 @@ mod tests {
 
         // Normal doc: low text ops — doesn't qualify at all
         let text_ops = 300u32;
-        let _font_changes = 50u32;
         assert!(text_ops < 1500);
     }
 
@@ -3649,8 +3649,8 @@ mod tests {
 
     #[test]
     fn test_scan_content_collects_used_font_names() {
-        let mut uchars = HashSet::new();
-        let mut fonts = HashSet::new();
+        let mut uchars = HashSet::default();
+        let mut fonts = HashSet::default();
         let content = b"BT /F1 12 Tf (Hello) Tj /F2 10 Tf (World) Tj ET";
         scan_content_for_text_operators(content, &mut uchars, &mut fonts);
         assert!(fonts.contains(&b"F1".to_vec()), "should collect F1");
@@ -5390,7 +5390,7 @@ mod tests {
         let (font2_id, font2_dict) = add_identity_font(b"SecondFont", vec![b'B'; 1000]);
         assert!(font1_id < font2_id);
 
-        let mut font_map = HashMap::new();
+        let mut font_map = HashMap::default();
         for (id, dict) in [(font1_id, font1_dict), (font2_id, font2_dict)] {
             font_map.insert(
                 id,
@@ -5408,7 +5408,7 @@ mod tests {
         let sorted_ids = [font1_id, font2_id];
         let mut budget = 1500;
         let mut truncated = false;
-        let mut cache = HashMap::new();
+        let mut cache = HashMap::default();
         let flagged = used_fonts_have_identity_h_no_tounicode(
             &sorted_ids,
             &font_map,
@@ -5430,7 +5430,7 @@ mod tests {
         // undecodable (suspected_garbled_text), only marked truncated.
         let mut zero_budget = 0;
         let mut truncated_only = false;
-        let mut cache_only = HashMap::new();
+        let mut cache_only = HashMap::default();
         assert!(!used_fonts_have_identity_h_no_tounicode(
             &[font2_id],
             &font_map,
@@ -5465,8 +5465,8 @@ mod tests {
         let (_executed, _counts, scanned_forms) = content_scan::scan_page_content(
             &doc,
             page_id,
-            &mut HashSet::new(),
-            &mut HashSet::new(),
+            &mut HashSet::default(),
+            &mut HashSet::default(),
             &mut bytes_left,
         );
         let remaining_after_scan = bytes_left;

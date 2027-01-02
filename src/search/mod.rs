@@ -2,16 +2,16 @@
 //! full-text (BM25) indexing — no Markdown, tables, headings or global layout.
 //!
 //! Extraction is the crate's own (content streams, fonts, ToUnicode repair,
-//! letter-spacing repair); [`order`] then groups the positioned runs into lines
+//! letter-spacing repair); `order` then groups the positioned runs into lines
 //! and column blocks so that words a reader meets one after another stay
 //! adjacent for phrase queries, and normalises the text (NFKC, ligatures,
 //! soft hyphens, line-end hyphenation).
 
 #[cfg(all(feature = "ocr", not(target_arch = "wasm32")))]
-mod ocr;
+pub(crate) mod ocr;
 mod order;
 
-use std::collections::{HashMap, HashSet};
+use crate::fast::{HashMap, HashSet};
 
 use lopdf::Document;
 
@@ -111,10 +111,11 @@ pub fn search_text_mem_flagged(
     buffer: &[u8],
     password: Option<&str>,
     options: &SearchOptions,
-) -> Result<(Vec<PageText>, HashSet<u32>), PdfError> {
+) -> Result<(Vec<PageText>, std::collections::HashSet<u32>), PdfError> {
     crate::validate_pdf_bytes(buffer)?;
     let (doc, _) = crate::load_document_from_mem_with_password(buffer, password)?;
-    extract_native(&doc, options, true)
+    let (pages, flagged) = extract_native(&doc, options, true)?;
+    Ok((pages, flagged.into_iter().collect()))
 }
 
 /// Letters and digits in a page's text.
@@ -284,7 +285,7 @@ fn extract_native(
     let ((items, _, _), _, _, rotations, _) =
         extractor::extract_for_search(doc, &font_cmaps, filter.as_ref(), true)?;
     let lopdf_pages = doc.get_pages();
-    let mut flagged: HashSet<u32> = HashSet::new();
+    let mut flagged: HashSet<u32> = HashSet::default();
     if flag_ocr {
         flagged.extend(crate::text_quality::analyze_text_quality(&items).pages_needing_ocr);
         // Each page's content is analysed on its own: in parallel, like extraction.
@@ -307,7 +308,7 @@ fn extract_native(
                 .collect::<Vec<_>>(),
         );
     }
-    let mut by_page: HashMap<u32, Vec<TextItem>> = HashMap::new();
+    let mut by_page: HashMap<u32, Vec<TextItem>> = HashMap::default();
     for item in items {
         if matches!(item.item_type, ItemType::Text | ItemType::FormField) {
             by_page.entry(item.page).or_default().push(item);
@@ -337,7 +338,7 @@ fn extract_native(
 
 /// One page of [`detect_and_search_pages_mem`]: its search text, and whether
 /// that text can be trusted, by the same rules as the Markdown pages of
-/// [`crate::detect_and_extract_pages_mem`].
+/// [`crate::parse_mem`].
 #[derive(Debug, Clone, Default)]
 pub struct SearchPage {
     /// 0-indexed page number.
@@ -352,9 +353,7 @@ pub struct SearchPage {
 }
 
 /// [`crate::detect_pdf_mem`] and every page's search text, from one load of the
-/// document and one analysis of each page: what
-/// [`crate::detect_and_extract_pages_mem`] gives, with search text in place of
-/// Markdown, for indexing without the cost of layout.
+/// document and one analysis of each page, for indexing without the cost of layout.
 pub fn detect_and_search_pages_mem(
     buffer: &[u8],
 ) -> Result<(crate::PdfProcessResult, Vec<SearchPage>), PdfError> {
@@ -377,7 +376,7 @@ pub fn detect_and_search_pages_mem(
     } else {
         crate::text_quality::analyze_text_quality(&items)
     };
-    let mut by_page: HashMap<u32, Vec<TextItem>> = HashMap::new();
+    let mut by_page: HashMap<u32, Vec<TextItem>> = HashMap::default();
     for item in items {
         if matches!(item.item_type, ItemType::Text | ItemType::FormField) {
             by_page.entry(item.page).or_default().push(item);

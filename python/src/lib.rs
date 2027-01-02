@@ -4,11 +4,14 @@
 //! 1-indexed on this side, as Python callers see them.
 
 use farser::search::{self, OcrModel, PageText, SearchOptions};
-use farser::{PdfError, PdfType};
+use farser::{ParseOptions, PdfError, PdfType, TextSource};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
+
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 create_exception!(
     _farser,
@@ -98,6 +101,60 @@ fn search_text<'py>(
         .detach(|| search::search_text_mem(data, password.as_deref(), &options))
         .map_err(raise)?;
     pages_list(py, &read, word_boxes)
+}
+
+/// The document as Markdown, with its headings; pages without trustworthy text are OCR'd
+/// when `ocr` names a model.
+#[pyfunction]
+#[pyo3(signature = (data, password=None, ocr=None, ocr_dpi=150.0))]
+fn parse<'py>(
+    py: Python<'py>,
+    data: &[u8],
+    password: Option<String>,
+    ocr: Option<String>,
+    ocr_dpi: f32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let mut options = ParseOptions {
+        ocr: ocr.is_some(),
+        ocr_dpi,
+        ..ParseOptions::default()
+    };
+    if let Some(name) = &ocr {
+        options.ocr_model = model(name)?;
+    }
+    let doc = py
+        .detach(|| farser::parse_mem(data, password.as_deref(), &options))
+        .map_err(raise)?;
+    let headings = PyList::empty(py);
+    for heading in &doc.headings {
+        let d = PyDict::new(py);
+        d.set_item("page", heading.page)?;
+        d.set_item("title", &heading.title)?;
+        headings.append(d)?;
+    }
+    let pages = PyList::empty(py);
+    for page in &doc.pages {
+        let d = PyDict::new(py);
+        d.set_item("page", page.page)?;
+        d.set_item("markdown", &page.markdown)?;
+        d.set_item("needs_ocr", page.needs_ocr)?;
+        d.set_item("ocr_reasons", &page.ocr_reasons)?;
+        d.set_item(
+            "source",
+            match page.source {
+                TextSource::Native => "native",
+                TextSource::Ocr => "ocr",
+                TextSource::Both => "both",
+            },
+        )?;
+        pages.append(d)?;
+    }
+    let d = PyDict::new(py);
+    d.set_item("title", &doc.title)?;
+    d.set_item("markdown", doc.markdown())?;
+    d.set_item("headings", headings)?;
+    d.set_item("pages", pages)?;
+    Ok(d)
 }
 
 /// OCR the given pages, whatever their native text.
@@ -198,6 +255,7 @@ fn detect_and_search<'py>(
 fn _farser(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("FarserError", m.py().get_type::<FarserError>())?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    m.add_function(wrap_pyfunction!(parse, m)?)?;
     m.add_function(wrap_pyfunction!(search_text, m)?)?;
     m.add_function(wrap_pyfunction!(ocr_pages, m)?)?;
     m.add_function(wrap_pyfunction!(detect, m)?)?;

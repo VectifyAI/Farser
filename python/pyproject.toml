@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "farser"
-description = "A fast PDF parser for search, written in Rust."
+description = "A fast PDF parser, written in Rust: text for search, and Markdown with headings and tables."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"

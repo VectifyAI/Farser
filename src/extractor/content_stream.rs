@@ -3,16 +3,16 @@
 //! Walks the page's content stream, tracking the graphics state and text
 //! matrix, and emits `TextItem`s and `PdfRect`s.
 
+use crate::fast::HashMap;
 use crate::text_utils::{decode_text_string, effective_font_size, expand_ligatures};
 use crate::tounicode::FontCMaps;
 use crate::types::{
-    attach_run_coverage, BoldSource, FontWidthInfo, ItemCoverage, ItemType, PageExtraction,
-    PdfLine, PdfRect, RunCoverage, TextItem,
+    attach_run_coverage, BoldSource, FontWidthInfo, ItemCoverage, ItemType, PdfLine, PdfRect,
+    RunCoverage, TextItem,
 };
 use crate::PdfError;
 use log::trace;
 use lopdf::{Document, Encoding, Object, ObjectId};
-use std::collections::HashMap;
 
 use super::fonts::{
     build_font_encodings, build_font_kinds, build_font_widths, build_type3_scales,
@@ -362,11 +362,9 @@ impl ActualTextBounds {
 pub(crate) struct TextExtractionOptions {
     /// Keep invisible (Tr 3) text instead of skipping it.
     pub(crate) include_invisible: bool,
-    /// Read bold from the weight class too — see
-    /// `PositionOptions::bold_from_weight`.
+    /// Read bold from the weight class too — see [`read_bold_from_weight`].
     pub(crate) bold_from_weight: bool,
-    /// The weight class from which `bold_from_weight` reads bold — see
-    /// `PositionOptions::bold_weight_threshold`.
+    /// The weight class from which `bold_from_weight` reads bold.
     pub(crate) bold_weight_threshold: u16,
     /// Return, per run, the codes shown through each font's CMap and how
     /// many of them the CMap had no entry for (see `RunCoverage`). Off for
@@ -386,6 +384,9 @@ pub(crate) struct TextExtractionOptions {
     /// do, not past the positioning that follows its last string
     /// (`[(IN) 562] TJ`). For `read_pages`.
     pub(crate) painted_width: bool,
+    /// Hand back the runs as painted beside the merged items: one walk of
+    /// the page for a caller that needs both.
+    pub(crate) keep_runs: bool,
 }
 
 impl Default for TextExtractionOptions {
@@ -398,6 +399,7 @@ impl Default for TextExtractionOptions {
             lean: false,
             paint_order: false,
             painted_width: false,
+            keep_runs: false,
         }
     }
 }
@@ -406,7 +408,7 @@ impl Default for TextExtractionOptions {
 /// otherwise: SemiBold and heavier.
 pub(crate) const DEFAULT_BOLD_WEIGHT_THRESHOLD: u16 = 600;
 
-/// `PositionOptions::bold_from_weight`: every item whose weight class is
+/// Every item whose weight class is
 /// `threshold` or more is bold, on the weight class's account unless the
 /// font's name or flags already said so. Runs are merged after this, so a
 /// run the weight makes bold stays apart from its plain neighbours the way
@@ -419,6 +421,37 @@ pub(crate) fn read_bold_from_weight(items: &mut [TextItem], threshold: u16) {
             item.bold_source = BoldSource::first(item.bold_source, Some(BoldSource::WeightClass));
         }
     }
+}
+
+/// [`extract_page_text_items_with_options`] with only `include_invisible`
+/// set — the shape the extraction tests drive pages through.
+#[cfg(test)]
+pub(crate) fn extract_page_text_items(
+    doc: &Document,
+    page_id: ObjectId,
+    page_num: u32,
+    font_cmaps: &FontCMaps,
+    include_invisible: bool,
+    style_cache: &mut FontStyleCache,
+    form_budget: &mut FormWalkBudget,
+) -> Result<(crate::types::PageExtraction, bool, PageRotation, bool), PdfError> {
+    extract_page_text_items_with_options(
+        doc,
+        page_id,
+        page_num,
+        font_cmaps,
+        TextExtractionOptions {
+            include_invisible,
+            ..TextExtractionOptions::default()
+        },
+        style_cache,
+        form_budget,
+    )
+    .map(
+        |(extraction, has_gid_fonts, rotation, skipped_invisible, _coverage, _runs)| {
+            (extraction, has_gid_fonts, rotation, skipped_invisible)
+        },
+    )
 }
 
 /// Returns `(page_extraction, has_gid_fonts, page_rotation, skipped_invisible,
@@ -441,7 +474,7 @@ pub(crate) fn extract_page_text_items_with_options(
     options: TextExtractionOptions,
     style_cache: &mut FontStyleCache,
     form_budget: &mut FormWalkBudget,
-) -> Result<(PageExtraction, bool, PageRotation, bool, Vec<RunCoverage>), PdfError> {
+) -> Result<super::PageResult, PdfError> {
     let include_invisible = options.include_invisible;
     let mut items = Vec::new();
     let mut rects: Vec<PdfRect> = Vec::new();
@@ -478,7 +511,7 @@ pub(crate) fn extract_page_text_items_with_options(
     let paint_resources = PaintResources::page(doc, page_id);
     // Unknown font resources may be Type3; infer stroke weight only for
     // positively resolved ordinary text fonts.
-    let paintable_fonts: std::collections::HashSet<String> = fonts
+    let paintable_fonts: crate::fast::HashSet<String> = fonts
         .iter()
         .filter(|(_, font)| {
             font.get(b"Subtype")
@@ -502,14 +535,12 @@ pub(crate) fn extract_page_text_items_with_options(
     let type3_y_flips = build_type3_y_flips(doc, &fonts);
 
     // Build maps of font resource names to their base font names and ToUnicode object refs
-    let mut font_base_names: std::collections::HashMap<String, String> =
-        std::collections::HashMap::new();
-    let mut font_tounicode_refs: std::collections::HashMap<String, u32> =
-        std::collections::HashMap::new();
-    let mut inline_cmaps: std::collections::HashMap<String, crate::tounicode::CMapEntry> =
-        std::collections::HashMap::new();
-    let mut font_styles: std::collections::HashMap<String, FontStyle> =
-        std::collections::HashMap::new();
+    let mut font_base_names: crate::fast::HashMap<String, String> = crate::fast::HashMap::default();
+    let mut font_tounicode_refs: crate::fast::HashMap<String, u32> =
+        crate::fast::HashMap::default();
+    let mut inline_cmaps: crate::fast::HashMap<String, crate::tounicode::CMapEntry> =
+        crate::fast::HashMap::default();
+    let mut font_styles: crate::fast::HashMap<String, FontStyle> = crate::fast::HashMap::default();
     for (font_name, font_dict) in &fonts {
         let resource_name = String::from_utf8_lossy(font_name).to_string();
         if let Ok(base_font) = font_dict.get(b"BaseFont") {
@@ -560,7 +591,7 @@ pub(crate) fn extract_page_text_items_with_options(
 
     // Cache font encodings from lopdf (once per font, not per text operand).
     // This avoids re-parsing ToUnicode CMap streams for every Tj/TJ operator.
-    let mut encoding_cache: HashMap<String, Encoding<'_>> = HashMap::new();
+    let mut encoding_cache: HashMap<String, Encoding<'_>> = HashMap::default();
     for (font_name, font_dict) in &fonts {
         let name = String::from_utf8_lossy(font_name).to_string();
         if let Ok(enc) = font_dict.get_font_encoding(doc) {
@@ -592,6 +623,7 @@ pub(crate) fn extract_page_text_items_with_options(
                 PageRotation::Upright,
                 false,
                 Vec::new(),
+                Vec::new(),
             ));
         }
     };
@@ -617,6 +649,7 @@ pub(crate) fn extract_page_text_items_with_options(
                 false,
                 PageRotation::Upright,
                 false,
+                Vec::new(),
                 Vec::new(),
             ));
         }
@@ -2127,7 +2160,7 @@ pub(crate) fn extract_page_text_items_with_options(
                             // dot. The painted glyphs decode better than that.
                             if actual_text
                                 .as_deref()
-                                .is_some_and(|text| text.contains('\u{FFFD}'))
+                                .is_some_and(crate::text_quality::has_undecoded)
                             {
                                 log::debug!(
                                     "ActualText contains U+FFFD; decoding the glyphs instead"
@@ -2396,6 +2429,7 @@ pub(crate) fn extract_page_text_items_with_options(
                         y1: y1d,
                         x2: x2d,
                         y2: y2d,
+                        page: page_num,
                     });
                     underline_lines.push(UnderlineLine {
                         x1: x1d,
@@ -2429,6 +2463,7 @@ pub(crate) fn extract_page_text_items_with_options(
                         y1: y1d,
                         x2: x2d,
                         y2: y2d,
+                        page: page_num,
                     });
                     underline_lines.push(UnderlineLine {
                         x1: x1d,
@@ -2739,8 +2774,18 @@ pub(crate) fn extract_page_text_items_with_options(
             page_rotation,
             skipped_invisible,
             run_coverage,
+            Vec::new(),
         ));
     }
+    let runs = if options.keep_runs {
+        items
+            .iter()
+            .filter(|item| matches!(item.item_type, ItemType::Text))
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
     let items = if page_rotation == PageRotation::Upright {
         super::merge_text_items_with_clips(items, &item_clips, visual_rtl, &replaced_text)
     } else {
@@ -2755,6 +2800,7 @@ pub(crate) fn extract_page_text_items_with_options(
         page_rotation,
         skipped_invisible,
         run_coverage,
+        runs,
     ))
 }
 
@@ -2929,9 +2975,245 @@ fn dedup_rects(rects: &mut Vec<PdfRect>) {
     });
 }
 
+/// Add to `doc` a Type0/Identity-H font without a program for a script
+/// whose subscript letters and vowel signs have zero advance: `/W` gives
+/// CIDs 1 to 7 the advances 958, 0, 344, 825, 0, 0 and 276, so CIDs 2, 5
+/// and 6 are such signs, and the ToUnicode CMap maps CIDs 1 and 4 to a
+/// letter plus the sign that makes the letter after it a subscript.
+#[cfg(test)]
+pub(crate) fn add_zero_advance_sign_font(doc: &mut Document) -> ObjectId {
+    use lopdf::{dictionary, Object, Stream};
+
+    const CMAP: &[u8] = b"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Test-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+6 beginbfchar
+<0001> <178917D2>
+<0002> <1789>
+<0003> <179C>
+<0004> <178F17D2>
+<0005> <1790>
+<0006> <17BB>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end";
+    let cmap_id = doc.add_object(Stream::new(dictionary! {}, CMAP.to_vec()));
+    let descriptor_id = doc.add_object(dictionary! {
+        "Type" => "FontDescriptor",
+        "FontName" => "AAAAAA+Signs",
+        "Flags" => 4,
+        "FontBBox" => vec![
+            Object::Integer(-100),
+            Object::Integer(-300),
+            1000.into(),
+            900.into(),
+        ],
+        "ItalicAngle" => 0,
+        "Ascent" => 900,
+        "Descent" => Object::Integer(-300),
+        "CapHeight" => 700,
+        "StemV" => 80,
+    });
+    let widths: Vec<Object> = [958, 0, 344, 825, 0, 0, 276]
+        .iter()
+        .map(|&width| Object::Integer(width))
+        .collect();
+    let cid_font_id = doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "CIDFontType2",
+        "BaseFont" => "AAAAAA+Signs",
+        "CIDSystemInfo" => dictionary! {
+            "Registry" => Object::string_literal("Adobe"),
+            "Ordering" => Object::string_literal("Identity"),
+            "Supplement" => 0,
+        },
+        "FontDescriptor" => descriptor_id,
+        "DW" => 1000,
+        "W" => vec![1.into(), Object::Array(widths)],
+        "CIDToGIDMap" => "Identity",
+    });
+    doc.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type0",
+        "BaseFont" => "AAAAAA+Signs",
+        "Encoding" => "Identity-H",
+        "DescendantFonts" => vec![cid_font_id.into()],
+        "ToUnicode" => cmap_id,
+    })
+}
+
+/// The six glyphs CIDs 1 to 6 of [`add_zero_advance_sign_font`] decode to:
+/// a word of a script whose subscript letters and vowel signs have zero
+/// advance.
+#[cfg(test)]
+pub(crate) const SIGNED_WORD: &str =
+    "\u{1789}\u{17D2}\u{1789}\u{179C}\u{178F}\u{17D2}\u{1790}\u{17BB}";
+
 #[cfg(test)]
 mod tests {
+    /// A one-page document whose page has the given Identity-H CIDFontType2
+    /// fonts, each a resource name, a `/BaseFont` name and a one-byte
+    /// ToUnicode CMap body (its bfchar entries), showing `content`.
+    fn one_byte_cid_font_page(
+        fonts: &[(&str, &str, &str)],
+        content: &[u8],
+    ) -> (lopdf::Document, lopdf::ObjectId) {
+        use lopdf::{dictionary, Dictionary, Document, Object, Stream};
 
+        let mut doc = Document::with_version("1.5");
+        let mut font_resources = Dictionary::new();
+        for &(resource, base_font, entries) in fonts {
+            let cmap = format!(
+                "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
+                 1 begincodespacerange\n<00> <FF>\nendcodespacerange\n\
+                 1 beginbfchar\n{entries}\nendbfchar\nendcmap\nend\nend\n"
+            );
+            let cmap_id = doc.add_object(Stream::new(dictionary! {}, cmap.into_bytes()));
+            let cid_font_id = doc.add_object(dictionary! {
+                "Type" => "Font",
+                "Subtype" => "CIDFontType2",
+                "BaseFont" => base_font,
+                "CIDSystemInfo" => dictionary! {
+                    "Registry" => Object::string_literal("Adobe"),
+                    "Ordering" => Object::string_literal("Identity"),
+                    "Supplement" => 0,
+                },
+                "DW" => 600,
+            });
+            let font_id = doc.add_object(dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type0",
+                "BaseFont" => base_font,
+                "Encoding" => "Identity-H",
+                "DescendantFonts" => vec![cid_font_id.into()],
+                "ToUnicode" => cmap_id,
+            });
+            font_resources.set(resource, font_id);
+        }
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content.to_vec()));
+        let pages_id = doc.new_object_id();
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! { "Font" => font_resources },
+            "Contents" => content_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            dictionary! { "Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1 }.into(),
+        );
+        let catalog_id = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages_id });
+        doc.trailer.set("Root", catalog_id);
+        (doc, page_id)
+    }
+
+    /// The items and the CMap coverage of the page, with or without the
+    /// coverage asked for.
+    #[allow(clippy::type_complexity)]
+    fn extract_with_coverage(
+        doc: &lopdf::Document,
+        page_id: lopdf::ObjectId,
+        cmap_coverage: bool,
+    ) -> (Vec<TextItem>, Vec<crate::types::RunCoverage>) {
+        let font_cmaps = crate::tounicode::FontCMaps::from_doc(doc);
+        let ((items, _, _), _, _, _, run_coverage, _) = extract_page_text_items_with_options(
+            doc,
+            page_id,
+            1,
+            &font_cmaps,
+            TextExtractionOptions {
+                cmap_coverage,
+                ..TextExtractionOptions::default()
+            },
+            &mut FontStyleCache::new(),
+            &mut FormWalkBudget::new(),
+        )
+        .unwrap();
+        (items, run_coverage)
+    }
+
+    /// A blank run — a mapped space and a control byte no CMap has — makes
+    /// no item; its coverage still counts, as a run without a position.
+    #[test]
+    fn a_blank_run_of_a_cid_font_keeps_its_cmap_coverage() {
+        use crate::tounicode::CidDecodeStats;
+        use crate::types::RunCoverage;
+
+        let (doc, page_id) = one_byte_cid_font_page(
+            &[("F1", "AAAAAA+Font", "<20> <0020>")],
+            b"BT /F1 12 Tf 72 700 Td <2001> Tj ET",
+        );
+        let (items, run_coverage) = extract_with_coverage(&doc, page_id, true);
+        assert!(items.is_empty(), "{items:?}");
+        assert_eq!(
+            run_coverage,
+            vec![RunCoverage {
+                position: None,
+                font: crate::types::FontLabel::from("AAAAAA+Font"),
+                stats: CidDecodeStats {
+                    codes: 2,
+                    interpolated: 0,
+                    unmapped: 1
+                },
+            }]
+        );
+        // A pass that does not ask for the coverage gathers none.
+        let (_, run_coverage) = extract_with_coverage(&doc, page_id, false);
+        assert!(run_coverage.is_empty());
+    }
+
+    /// A blank run of one font followed by a run of another: the blank
+    /// run's coverage waits for the next item and rides with it, under its
+    /// own font's name, beside the coverage of the font that made the item.
+    #[test]
+    fn a_blank_run_waiting_beside_another_font_keeps_its_own_name() {
+        use crate::tounicode::CidDecodeStats;
+        use crate::types::{FontLabel, RunCoverage};
+
+        let (doc, page_id) = one_byte_cid_font_page(
+            &[
+                ("F1", "AAAAAA+Font", "<20> <0020>"),
+                ("F2", "BBBBBB+Font", "<41> <0041>"),
+            ],
+            b"BT /F1 12 Tf 72 700 Td <2001> Tj /F2 12 Tf <41> Tj ET",
+        );
+        let (items, run_coverage) = extract_with_coverage(&doc, page_id, true);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].text, "A");
+        let position = Some((items[0].x, items[0].y, items[0].width));
+        assert_eq!(
+            run_coverage,
+            vec![
+                RunCoverage {
+                    position,
+                    font: FontLabel::from("AAAAAA+Font"),
+                    stats: CidDecodeStats {
+                        codes: 2,
+                        interpolated: 0,
+                        unmapped: 1
+                    },
+                },
+                RunCoverage {
+                    position,
+                    font: FontLabel::from("BBBBBB+Font"),
+                    stats: CidDecodeStats {
+                        codes: 1,
+                        interpolated: 0,
+                        unmapped: 0
+                    },
+                },
+            ]
+        );
+    }
     use super::*;
 
     fn rect(x: f32, y: f32, w: f32, h: f32, page: u32) -> PdfRect {
@@ -2942,6 +3224,365 @@ mod tests {
             height: h,
             page,
         }
+    }
+
+    fn simple_doc_with_content(content: &[u8]) -> (lopdf::Document, lopdf::ObjectId) {
+        doc_with_fonts(content, &[("F1", "Helvetica")])
+    }
+
+    /// A one-page document showing `content` with the given `(tag, BaseFont)`
+    /// Type1 faces, every glyph 600 units wide.
+    fn doc_with_fonts(
+        content: &[u8],
+        fonts: &[(&str, &str)],
+    ) -> (lopdf::Document, lopdf::ObjectId) {
+        use lopdf::{dictionary, Object, Stream};
+
+        let mut doc = lopdf::Document::new();
+        let widths: Vec<Object> = (0..=255).map(|_| 600.into()).collect();
+        let mut font_dict = dictionary! {};
+        for (tag, base_font) in fonts {
+            let font_id = doc.add_object(dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type1",
+                "BaseFont" => *base_font,
+                "FirstChar" => 0,
+                "LastChar" => 255,
+                "Widths" => Object::Array(widths.clone()),
+            });
+            font_dict.set(tag.as_bytes().to_vec(), Object::Reference(font_id));
+        }
+        let content_id = doc.add_object(Object::Stream(Stream::new(
+            dictionary! {},
+            content.to_vec(),
+        )));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Contents" => Object::Reference(content_id),
+            "Resources" => dictionary! {
+                "Font" => font_dict,
+            },
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages_id = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Count" => Object::Integer(1),
+            "Kids" => vec![Object::Reference(page_id)],
+        });
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+
+        (doc, page_id)
+    }
+
+    fn extract_simple_items(content: &[u8]) -> Vec<TextItem> {
+        extract_items_with_fonts(content, &[("F1", "Helvetica")])
+    }
+
+    fn extract_items_with_fonts(content: &[u8], fonts: &[(&str, &str)]) -> Vec<TextItem> {
+        use crate::tounicode::FontCMaps;
+
+        let (doc, page_id) = doc_with_fonts(content, fonts);
+        let font_cmaps = FontCMaps::from_doc(&doc);
+        let ((items, _, _), _, _, _) = extract_page_text_items(
+            &doc,
+            page_id,
+            1,
+            &font_cmaps,
+            false,
+            &mut FontStyleCache::new(),
+            &mut FormWalkBudget::new(),
+        )
+        .unwrap();
+        items
+    }
+
+    #[test]
+    fn painted_bold_survives_text_objects_and_graphics_state() {
+        let items = extract_simple_items(
+            b"
+            0.3 w 2 Tr BT /F1 12 Tf 72 700 Td (Lead) Tj ET
+            BT /F1 12 Tf 72 680 Td (Still bold) Tj ET
+            q 0 Tr BT /F1 12 Tf 72 660 Td (Plain) Tj ET Q
+            BT /F1 12 Tf 72 640 Td (Restored) Tj ET
+            0 Tr BT /F1 12 Tf 72 620 Td (Body) Tj ET",
+        );
+        let styles: Vec<_> = items.iter().map(|i| (i.text.as_str(), i.is_bold)).collect();
+        assert_eq!(
+            styles,
+            [
+                ("Lead", true),
+                ("Still bold", true),
+                ("Plain", false),
+                ("Restored", true),
+                ("Body", false)
+            ]
+        );
+    }
+
+    #[test]
+    fn runs_painted_outside_their_clip_are_left_out_even_when_invisible_text_is_wanted() {
+        use crate::tounicode::FontCMaps;
+
+        let content = b"
+            BT /F1 12 Tf 72 700 Td (Body) Tj ET
+            q 72 400 300 200 re W n
+            BT /F1 12 Tf 80 500 Td (Inside) Tj ET
+            BT /F1 12 Tf 80 300 Td (Below) Tj ET
+            BT /F1 12 Tf 80 395 Td (Straddling) Tj ET
+            Q
+            BT /F1 12 Tf 80 200 Td (After) Tj ET";
+        let (doc, page_id) = simple_doc_with_content(content);
+        let font_cmaps = FontCMaps::from_doc(&doc);
+        let extract = |include_invisible: bool| {
+            let ((items, _, _), _, _, skipped_invisible) = extract_page_text_items(
+                &doc,
+                page_id,
+                1,
+                &font_cmaps,
+                include_invisible,
+                &mut FontStyleCache::new(),
+                &mut FormWalkBudget::new(),
+            )
+            .unwrap();
+            let mut texts: Vec<String> = items.into_iter().map(|item| item.text).collect();
+            texts.sort();
+            (texts, skipped_invisible)
+        };
+
+        // Clipped-away runs are not an invisible layer: `include_invisible`
+        // does not bring them back, and they do not trigger the retry that
+        // recovers render-mode-3 text.
+        for include_invisible in [false, true] {
+            let (texts, skipped_invisible) = extract(include_invisible);
+            assert_eq!(texts, ["After", "Body", "Inside", "Straddling"]);
+            assert!(!skipped_invisible);
+        }
+    }
+
+    #[test]
+    fn painted_bold_covers_supported_page_show_operators() {
+        for show in ["(Styled) Tj", "[(Sty) (led)] TJ", "(Styled) '"] {
+            let content = format!("0.3 w 2 Tr BT /F1 12 Tf 72 700 Td {show} ET");
+            let items = extract_simple_items(content.as_bytes());
+            assert_eq!(items.len(), 1, "{show}: {items:?}");
+            assert_eq!(items[0].text, "Styled");
+            assert!(items[0].is_bold, "{show}: {items:?}");
+        }
+    }
+
+    #[test]
+    fn painted_bold_reaches_an_actual_text_span() {
+        // The span's replacement text is emitted at EMC in place of the
+        // glyphs painted inside it; the fill-and-stroke that made those
+        // glyphs heavier makes the item bold, on the paint's account.
+        let items = extract_simple_items(
+            b"0.3 w 2 Tr BT /F1 12 Tf 72 700 Td /Span << /ActualText (Real) >> BDC (Fake) Tj EMC ET",
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text, "Real");
+        assert!(items[0].is_bold);
+        assert_eq!(items[0].bold_source, Some(BoldSource::Painted));
+        let plain = extract_simple_items(
+            b"BT /F1 12 Tf 72 700 Td /Span << /ActualText (Real) >> BDC (Fake) Tj EMC ET",
+        );
+        assert_eq!(plain.len(), 1);
+        assert!(!plain[0].is_bold);
+        assert_eq!(plain[0].bold_source, None);
+
+        // A span that painted no glyph has no paint to read, whatever the
+        // state in force.
+        let empty = extract_simple_items(
+            b"0.3 w 2 Tr BT /F1 12 Tf 72 700 Td /Span << /ActualText (Real) >> BDC EMC ET",
+        );
+        assert_eq!(empty.len(), 1);
+        assert_eq!(empty[0].text, "Real");
+        assert!(!empty[0].is_bold);
+        assert_eq!(empty[0].bold_source, None);
+
+        // The font that painted the glyphs is the one judged: a symbol face
+        // is a glyph drawing, not emphasis, whatever the replacement says,
+        // and the `Tf` in force at EMC does not stand in for it.
+        let fonts = [("F1", "Helvetica"), ("F2", "Wingdings")];
+        let symbols = extract_items_with_fonts(
+            b"0.3 w 2 Tr BT /F2 12 Tf 72 700 Td /Span << /ActualText (Real) >> BDC (n) Tj EMC ET",
+            &fonts,
+        );
+        assert_eq!(symbols.len(), 1);
+        assert!(!symbols[0].is_bold);
+        let switched = extract_items_with_fonts(
+            b"0.3 w 2 Tr BT /F1 12 Tf 72 700 Td /Span << /ActualText (Real) >> BDC (Fake) Tj /F2 12 Tf EMC ET",
+            &fonts,
+        );
+        assert_eq!(switched.len(), 1);
+        assert!(switched[0].is_bold);
+        assert_eq!(switched[0].bold_source, Some(BoldSource::Painted));
+    }
+
+    #[test]
+    fn painted_bold_restores_paint_and_preserves_explicit_font_styles() {
+        let items = extract_simple_items(
+            b"0.3 w 2 Tr BT /F1 12 Tf 72 700 Td (Lead) Tj ET
+              q 1 0 0 RG BT /F1 12 Tf 72 680 Td (Outline) Tj ET Q
+              BT /F1 12 Tf 72 660 Td (Restored) Tj ET",
+        );
+        assert_eq!(
+            items.iter().map(|i| i.is_bold).collect::<Vec<_>>(),
+            [true, false, true]
+        );
+
+        for (subtype, name, expected_bold, expected_italic) in [
+            ("Type1", "Helvetica-BoldOblique", true, true),
+            ("Type3", "Helvetica", false, false),
+            ("Unknown", "Helvetica", false, false),
+            ("Type1", "Wingdings", false, false),
+        ] {
+            let (mut doc, page_id) =
+                simple_doc_with_content(b"0.3 w 2 Tr BT /F1 12 Tf 72 700 Td (A) Tj ET");
+            let font = doc.get_object_mut((1, 0)).unwrap().as_dict_mut().unwrap();
+            font.set("Subtype", Object::Name(subtype.as_bytes().to_vec()));
+            font.set("BaseFont", Object::Name(name.as_bytes().to_vec()));
+            let font_cmaps = FontCMaps::from_doc(&doc);
+            let ((items, _, _), _, _, _) = extract_page_text_items(
+                &doc,
+                page_id,
+                1,
+                &font_cmaps,
+                false,
+                &mut FontStyleCache::new(),
+                &mut FormWalkBudget::new(),
+            )
+            .unwrap();
+            assert_eq!(items.len(), 1, "{name}");
+            assert_eq!(items[0].is_bold, expected_bold, "{name}");
+            assert_eq!(items[0].is_italic, expected_italic, "{name}");
+        }
+    }
+
+    #[test]
+    fn stroke_only_clip_and_hairline_text_do_not_gain_bold() {
+        for setup in [
+            "0 Tr",
+            "1 Tr",
+            "3 Tr",
+            "4 Tr",
+            "5 Tr",
+            "7 Tr",
+            "0 w 2 Tr",
+            "0.001 w 2 Tr",
+            "1 0 0 RG 2 Tr",
+            "[1 2] 0 d 2 Tr",
+            "/Unknown gs 2 Tr",
+        ] {
+            let content = format!("{setup} BT /F1 12 Tf 72 700 Td (Body) Tj ET");
+            let items = extract_simple_items(content.as_bytes());
+            assert!(items.iter().all(|i| !i.is_bold), "{setup}: {items:?}");
+        }
+        let items = extract_simple_items(b"0.3 w 6 Tr BT /F1 12 Tf 72 700 Td (Weighted) Tj ET");
+        assert!(items[0].is_bold);
+    }
+
+    #[test]
+    fn painted_bold_preserves_word_boundary_and_plain_text() {
+        let items =
+            extract_simple_items(b"BT /F1 12 Tf 72 700 Td 0.3 w 2 Tr (Lead) Tj 0 Tr ( body) Tj ET");
+        assert_eq!(items.len(), 2);
+        let line = crate::types::TextLine {
+            items,
+            y: 700.0,
+            page: 1,
+            adaptive_threshold: 0.1,
+        };
+        assert_eq!(line.text(), "Lead body");
+        assert_eq!(
+            line.text_with_formatting(true, false, false),
+            "**Lead** body"
+        );
+    }
+
+    #[test]
+    fn painted_bold_preserves_invisible_layer_extraction_policy() {
+        let items = extract_simple_items(
+            b"0.3 w 3 Tr BT /F1 12 Tf 72 700 Td (First) Tj ET
+              BT /F1 12 Tf 72 680 Td 3 Tr (Hidden) Tj ET
+              BT /F1 12 Tf 72 660 Td (Layer body) Tj ET",
+        );
+        assert_eq!(
+            items.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(),
+            ["First", "Layer body"]
+        );
+        assert!(items.iter().all(|i| !i.is_bold));
+    }
+
+    #[test]
+    fn unresolved_ancestor_type3_font_does_not_gain_painted_bold() {
+        use lopdf::{dictionary, Stream};
+
+        let (mut doc, page_id) =
+            simple_doc_with_content(b"0.3 w 2 Tr BT /F1 12 Tf 72 700 Td (A) Tj ET");
+        let glyph = doc.add_object(Stream::new(
+            dictionary! {},
+            b"600 0 0 0 600 700 d1 0 0 600 700 re f".to_vec(),
+        ));
+        let font = doc.get_object_mut((1, 0)).unwrap().as_dict_mut().unwrap();
+        font.set("Subtype", "Type3");
+        font.set(
+            "FontMatrix",
+            vec![
+                0.001.into(),
+                0.into(),
+                0.into(),
+                0.001.into(),
+                0.into(),
+                0.into(),
+            ],
+        );
+        font.set("FontBBox", vec![0.into(), 0.into(), 600.into(), 700.into()]);
+        font.set("CharProcs", dictionary! { "A" => Object::Reference(glyph) });
+        font.set(
+            "Encoding",
+            dictionary! { "Differences" => vec![65.into(), Object::Name(b"A".to_vec())] },
+        );
+
+        let resources = doc
+            .get_dictionary_mut(page_id)
+            .unwrap()
+            .remove(b"Resources")
+            .unwrap();
+        let catalog = doc.trailer.get(b"Root").unwrap().as_reference().unwrap();
+        let parent = doc
+            .get_dictionary(catalog)
+            .unwrap()
+            .get(b"Pages")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        doc.get_dictionary_mut(parent)
+            .unwrap()
+            .set("Resources", resources);
+        doc.get_dictionary_mut(page_id)
+            .unwrap()
+            .set("Parent", Object::Reference(parent));
+        // Direct ancestor resources are not resolved by the current font
+        // reader. An unresolved name must not bypass the Type3 exclusion.
+        assert!(doc.get_page_fonts(page_id).unwrap().is_empty());
+        let font_cmaps = FontCMaps::from_doc(&doc);
+        let ((items, _, _), _, _, _) = extract_page_text_items(
+            &doc,
+            page_id,
+            1,
+            &font_cmaps,
+            false,
+            &mut FontStyleCache::new(),
+            &mut FormWalkBudget::new(),
+        )
+        .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text, "A");
+        assert!(!items[0].is_bold);
     }
 
     #[test]
@@ -2993,7 +3634,998 @@ mod tests {
         assert_eq!(single.len(), 1);
     }
 
-    // שלום
+    #[test]
+    fn thick_stroked_rule_does_not_mark_underline() {
+        let content = b"BT /F1 12 Tf 1 0 0 1 100 500 Tm (THICK) Tj ET
+4 w
+100 498 m 170 498 l S
+BT /F1 12 Tf 1 0 0 1 100 480 Tm (THIN) Tj ET
+1 w
+100 478 m 160 478 l S";
+
+        let items = extract_simple_items(content);
+        let thick = items.iter().find(|item| item.text == "THICK").unwrap();
+        let thin = items.iter().find(|item| item.text == "THIN").unwrap();
+
+        assert!(!thick.is_underline);
+        assert!(thin.is_underline);
+    }
+
+    #[test]
+    fn rotated_page_underline_is_detected_after_coordinate_correction() {
+        let content = b"BT /F1 12 Tf 0 1 -1 0 200 100 Tm (HELLO) Tj ET
+BT /F1 12 Tf 0 1 -1 0 240 100 Tm (WORLD) Tj ET
+1 w
+202 100 m 202 170 l S";
+
+        let items = extract_simple_items(content);
+        let hello = items.iter().find(|item| item.text == "HELLO").unwrap();
+        let world = items.iter().find(|item| item.text == "WORLD").unwrap();
+
+        assert!(hello.is_underline);
+        assert!(!world.is_underline);
+    }
+
+    #[test]
+    fn quote_operator_text_carries_advance_width() {
+        // `'` (move-to-next-line-and-show-text) must retain the string's
+        // advance width like Tj — zero-width items are invisible to
+        // geometric underline/strikeout detection.
+        let content = b"BT /F1 12 Tf 12 TL 1 0 0 1 100 512 Tm (first) Tj (struck) ' ET
+1 w
+99 503 m 145 503 l S";
+
+        let items = extract_simple_items(content);
+        let struck = items.iter().find(|item| item.text == "struck").unwrap();
+
+        // 6 glyphs x 600/1000 x 12pt = 43.2pt, drawn one leading below Tm.
+        assert!((struck.width - 43.2).abs() < 0.1);
+        assert!((struck.y - 500.0).abs() < 0.1);
+        assert!(struck.is_strikeout);
+        assert!(!struck.is_underline);
+    }
+
+    #[test]
+    fn quote_operator_advances_text_matrix() {
+        // Text shown after `'` on the same line must start past the shown
+        // string: "CD" lands at x=114.4 (2 glyphs x 600/1000 x 12pt after
+        // x=100), flush against "AB", so the merge pass joins them. Without
+        // the advance "CD" overlaps "AB" at x=100 and the items stay apart.
+        let content = b"BT /F1 12 Tf 12 TL 1 0 0 1 100 512 Tm (AB) ' (CD) Tj ET";
+
+        let items = extract_simple_items(content);
+        let merged = items.iter().find(|item| item.text == "ABCD").unwrap();
+
+        assert!((merged.x - 100.0).abs() < 0.1);
+        assert!((merged.width - 28.8).abs() < 0.1);
+        assert!((merged.y - 500.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn double_quote_operator_sets_spacing_moves_to_the_next_line_and_shows_text() {
+        // `aw ac string "` is `aw Tw ac Tc string '`: the word and character
+        // spacing apply to the string it shows and stay in force after it.
+        // "a b" is 3 glyphs x 7.2pt, plus 1pt of character spacing per glyph
+        // and 2pt of word spacing for its space: 26.6pt, one leading below.
+        let content =
+            b"BT /F1 12 Tf 12 TL 1 0 0 1 100 512 Tm (first) Tj 2 1 (a b) \" T* (c d) Tj ET";
+        let items = extract_simple_items(content);
+        let texts: Vec<&str> = items.iter().map(|item| item.text.as_str()).collect();
+        assert_eq!(texts, ["first", "a b", "c d"]);
+        let shown = &items[1];
+        assert!((shown.x - 100.0).abs() < 0.1, "{shown:?}");
+        assert!((shown.y - 500.0).abs() < 0.1, "{shown:?}");
+        assert!((shown.width - 26.6).abs() < 0.1, "{shown:?}");
+        // The next line is measured with the spacing `"` set.
+        let after = &items[2];
+        assert!((after.y - 488.0).abs() < 0.1, "{after:?}");
+        assert!((after.width - 26.6).abs() < 0.1, "{after:?}");
+        // The text `"` shows reads like any other run's, paint included.
+        assert_eq!(shown.render_mode, Some(0));
+        assert_eq!(shown.fill_color, Some([0, 0, 0]));
+    }
+
+    /// `(text, fill_color, stroke_color, render_mode)` of each item.
+    #[allow(clippy::type_complexity)]
+    fn paint_of(items: &[TextItem]) -> Vec<(&str, Option<[u8; 3]>, Option<[u8; 3]>, Option<u8>)> {
+        items
+            .iter()
+            .map(|item| {
+                (
+                    item.text.as_str(),
+                    item.fill_color,
+                    item.stroke_color,
+                    item.render_mode,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn runs_report_the_paint_they_were_shown_with() {
+        const BLACK: Option<[u8; 3]> = Some([0, 0, 0]);
+        let items = extract_simple_items(
+            b"BT /F1 12 Tf 72 700 Td (Black) Tj ET
+              1 0 0 rg BT /F1 12 Tf 72 680 Td (Red) Tj ET
+              0 0 1 0 k 0 1 0 RG 2 Tr BT /F1 12 Tf 72 660 Td [(Yel) -250 (low)] TJ ET
+              0.5 g 0 Tr BT /F1 12 Tf 12 TL 72 652 Td (Gray) ' ET",
+        );
+        assert_eq!(
+            paint_of(&items),
+            [
+                ("Black", BLACK, BLACK, Some(0)),
+                ("Red", Some([255, 0, 0]), BLACK, Some(0)),
+                ("Yel low", Some([255, 255, 0]), Some([0, 255, 0]), Some(2)),
+                ("Gray", Some([128, 128, 128]), Some([0, 255, 0]), Some(0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn paint_and_render_mode_are_restored_by_q_and_hold_across_text_objects() {
+        const BLUE: Option<[u8; 3]> = Some([0, 0, 255]);
+        const BLACK: Option<[u8; 3]> = Some([0, 0, 0]);
+        let items = extract_simple_items(
+            b"0 0 1 rg 1 Tr BT /F1 12 Tf 72 700 Td (Outer) Tj ET
+              q 1 0 0 rg 0.5 G 0 Tr BT /F1 12 Tf 72 680 Td (Inner) Tj ET Q
+              BT /F1 12 Tf 72 660 Td (Restored) Tj ET
+              BT /F1 12 Tf 72 640 Td 0 Tr (Set) Tj ET
+              BT /F1 12 Tf 72 620 Td (Kept) Tj ET",
+        );
+        assert_eq!(
+            paint_of(&items),
+            [
+                ("Outer", BLUE, BLACK, Some(1)),
+                ("Inner", Some([255, 0, 0]), Some([128, 128, 128]), Some(0)),
+                ("Restored", BLUE, BLACK, Some(1)),
+                ("Set", BLUE, BLACK, Some(0)),
+                ("Kept", BLUE, BLACK, Some(0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn invisible_runs_report_their_mode_and_are_extracted_as_before() {
+        use crate::tounicode::FontCMaps;
+
+        // "Hidden" is shown under `3 Tr` inside its own text object and is
+        // left out unless the invisible layer is asked for. "Carried" is
+        // shown in the next text object, where the extractor has always
+        // kept it; the mode still in force is 3 and it reports so.
+        let content = b"BT /F1 12 Tf 72 700 Td (Shown) Tj 0 -20 Td 3 Tr (Hidden) Tj ET
+              BT /F1 12 Tf 72 660 Td (Carried) Tj ET
+              0 Tr BT /F1 12 Tf 72 640 Td (Again) Tj ET";
+        let (doc, page_id) = simple_doc_with_content(content);
+        let font_cmaps = FontCMaps::from_doc(&doc);
+        let extract = |include_invisible: bool| {
+            let ((items, _, _), _, _, skipped_invisible) = extract_page_text_items(
+                &doc,
+                page_id,
+                1,
+                &font_cmaps,
+                include_invisible,
+                &mut FontStyleCache::new(),
+                &mut FormWalkBudget::new(),
+            )
+            .unwrap();
+            let modes: Vec<(String, Option<u8>)> = items
+                .into_iter()
+                .map(|item| (item.text, item.render_mode))
+                .collect();
+            (modes, skipped_invisible)
+        };
+        let owned = |pairs: &[(&str, u8)]| -> Vec<(String, Option<u8>)> {
+            pairs
+                .iter()
+                .map(|&(text, mode)| (text.to_string(), Some(mode)))
+                .collect()
+        };
+        assert_eq!(
+            extract(false),
+            (owned(&[("Shown", 0), ("Carried", 3), ("Again", 0)]), true)
+        );
+        assert_eq!(
+            extract(true),
+            (
+                owned(&[("Shown", 0), ("Hidden", 3), ("Carried", 3), ("Again", 0)]),
+                false
+            )
+        );
+    }
+
+    #[test]
+    fn actual_text_span_reports_the_paint_of_its_first_painted_glyph() {
+        let items = extract_simple_items(
+            b"BT /F1 12 Tf 72 700 Td 1 0 0 rg 1 Tr /Span << /ActualText (Real) >> BDC
+              () Tj (Fa) Tj 0 0 1 rg 0 Tr (ke) Tj 0 g EMC ET",
+        );
+        assert_eq!(
+            paint_of(&items),
+            [("Real", Some([255, 0, 0]), Some([0, 0, 0]), Some(1))]
+        );
+        // A span that painted nothing reports the paint in force at its end.
+        let empty = extract_simple_items(
+            b"BT /F1 12 Tf 72 700 Td 1 0 0 rg /Span << /ActualText (Real) >> BDC 0 0 1 rg EMC ET",
+        );
+        assert_eq!(
+            paint_of(&empty),
+            [("Real", Some([0, 0, 255]), Some([0, 0, 0]), Some(0))]
+        );
+    }
+
+    #[test]
+    fn actual_text_span_is_made_heavier_by_the_paint_of_its_first_painted_glyph() {
+        // Paint set after the span's first glyph changes neither its
+        // reported render mode nor whether its fill and stroke add weight.
+        let reset = extract_simple_items(
+            b"0.3 w 2 Tr BT /F1 12 Tf 72 700 Td /Span << /ActualText (Real) >> BDC
+              (Fake) Tj 0 Tr EMC ET",
+        );
+        assert_eq!(reset.len(), 1);
+        assert_eq!(reset[0].render_mode, Some(2));
+        assert!(reset[0].is_bold);
+        assert_eq!(reset[0].bold_source, Some(BoldSource::Painted));
+        let set_late = extract_simple_items(
+            b"0.3 w BT /F1 12 Tf 72 700 Td /Span << /ActualText (Real) >> BDC
+              (Fake) Tj 2 Tr EMC ET",
+        );
+        assert_eq!(set_late.len(), 1);
+        assert_eq!(set_late[0].render_mode, Some(0));
+        assert!(!set_late[0].is_bold);
+        assert_eq!(set_late[0].bold_source, None);
+    }
+
+    #[test]
+    fn double_quote_operator_outside_a_text_object_is_ignored() {
+        // Like `Tj` and `TJ` outside a text object, `"` there shows nothing
+        // and sets no spacing: "b c" is measured without the 5pt of word
+        // spacing it would add, 3 glyphs x 7.2pt.
+        let items = extract_simple_items(
+            b"BT /F1 12 Tf 12 TL 72 700 Td (a) Tj ET 5 1 (stray) \" BT /F1 12 Tf 72 680 Td (b c) Tj ET",
+        );
+        let texts: Vec<&str> = items.iter().map(|item| item.text.as_str()).collect();
+        assert_eq!(texts, ["a", "b c"]);
+        assert!((items[1].width - 21.6).abs() < 0.1, "{:?}", items[1]);
+    }
+
+    #[test]
+    fn text_rise_shifts_item_baseline() {
+        // Ts displaces the glyph origin vertically without touching the
+        // advance; the next run at rise 0 must return to the original
+        // baseline and follow the raised run horizontally.
+        let content =
+            b"BT /F1 12 Tf 1 0 0 1 100 500 Tm (base) Tj 5 Ts (super) Tj 0 Ts (after) Tj ET";
+
+        let items = extract_simple_items(content);
+        let base = items.iter().find(|item| item.text == "base").unwrap();
+        let raised = items.iter().find(|item| item.text == "super").unwrap();
+        let after = items.iter().find(|item| item.text == "after").unwrap();
+
+        assert!((base.y - 500.0).abs() < 0.1);
+        assert!((raised.y - 505.0).abs() < 0.1);
+        assert!((after.y - 500.0).abs() < 0.1);
+        assert!(after.x > raised.x);
+    }
+
+    #[test]
+    fn actual_text_item_uses_glyph_rise() {
+        // The ActualText replacement item must render at the rise in
+        // effect when its glyphs were drawn — not the unshifted BDC
+        // baseline, and not whatever rise is set by EMC time.
+        let content = b"BT /F1 12 Tf 1 0 0 1 100 500 Tm \
+/Span <</ActualText (super) >> BDC 5 Ts (sup) Tj 0 Ts EMC (after) Tj ET";
+
+        let items = extract_simple_items(content);
+        let sup = items.iter().find(|item| item.text == "super").unwrap();
+        let after = items.iter().find(|item| item.text == "after").unwrap();
+
+        assert!((sup.y - 505.0).abs() < 0.1);
+        assert!((after.y - 500.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn actual_text_shown_with_quote_op_uses_moved_risen_baseline() {
+        // When the tagged span's show op is `'`, the glyph position is
+        // only known AFTER its line move — falling back to the BDC-entry
+        // matrix would place the item on the previous line, unrisen.
+        let content = b"BT /F1 12 Tf 14 TL 1 0 0 1 100 500 Tm \
+/Span <</ActualText (replaced) >> BDC 3 Ts (raw) ' 0 Ts EMC ET";
+
+        let items = extract_simple_items(content);
+        let item = items.iter().find(|item| item.text == "replaced").unwrap();
+
+        // Line move: 500 - 14 = 486; rise: +3 -> 489.
+        assert!((item.y - 489.0).abs() < 0.1);
+        assert!(item.width > 0.0);
+    }
+
+    #[test]
+    fn strikeout_detected_on_risen_text() {
+        // The rule crosses the glyphs at their risen position; without the
+        // rise in item.y the strike window sits 4pt too low and misses.
+        let content = b"BT /F1 12 Tf 1 0 0 1 100 500 Tm 4 Ts (struck) Tj ET
+1 w
+99 507 m 145 507 l S";
+
+        let items = extract_simple_items(content);
+        let struck = items.iter().find(|item| item.text == "struck").unwrap();
+
+        assert!((struck.y - 504.0).abs() < 0.1);
+        assert!(struck.is_strikeout);
+        assert!(!struck.is_underline);
+    }
+
+    #[test]
+    fn test_skip_excessive_operations() {
+        use crate::tounicode::FontCMaps;
+        use lopdf::{dictionary, Object, Stream};
+
+        let mut doc = lopdf::Document::new();
+
+        // "0 0 m\n" = 6 bytes per op, 1_100_000 ops → ~6.6 MB content stream
+        let ops_bytes = "0 0 m\n".repeat(1_100_000).into_bytes();
+        let stream = Stream::new(dictionary! {}, ops_bytes);
+        let content_id = doc.add_object(Object::Stream(stream));
+
+        let page_dict = dictionary! {
+            "Type" => "Page",
+            "Contents" => Object::Reference(content_id),
+            "Resources" => dictionary! {},
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        };
+        let page_id = doc.add_object(page_dict);
+
+        // Register the page so get_page_content can find it
+        let pages_dict = dictionary! {
+            "Type" => "Pages",
+            "Count" => Object::Integer(1),
+            "Kids" => vec![Object::Reference(page_id)],
+        };
+        let pages_id = doc.add_object(pages_dict);
+        let catalog = dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        };
+        doc.add_object(catalog);
+
+        let font_cmaps = FontCMaps::from_doc(&doc);
+        let result = extract_page_text_items(
+            &doc,
+            page_id,
+            1,
+            &font_cmaps,
+            false,
+            &mut FontStyleCache::new(),
+            &mut FormWalkBudget::new(),
+        )
+        .unwrap();
+        let ((items, rects, lines), _has_gid, _coords_rotated, _skipped_invisible) = result;
+        assert!(items.is_empty());
+        assert!(rects.is_empty());
+        assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn test_q_restores_current_font_for_text_decoding() {
+        use crate::tounicode::FontCMaps;
+        use lopdf::{dictionary, Object, Stream};
+
+        fn cmap_stream(dst_hex: &str) -> Stream {
+            let cmap = format!(
+                r#"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Test-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<00> <FF>
+endcodespacerange
+1 beginbfchar
+<41> <{dst_hex}>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end"#
+            );
+            Stream::new(dictionary! {}, cmap.into_bytes())
+        }
+
+        let mut doc = lopdf::Document::new();
+        let f1_cmap = doc.add_object(Object::Stream(cmap_stream("0058"))); // X
+        let f2_cmap = doc.add_object(Object::Stream(cmap_stream("0059"))); // Y
+        let f1 = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "ToUnicode" => Object::Reference(f1_cmap),
+        });
+        let f2 = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "ToUnicode" => Object::Reference(f2_cmap),
+        });
+
+        let content = b"BT /F1 12 Tf 10 700 Tm <41> Tj ET
+q
+BT /F2 12 Tf 20 700 Tm <41> Tj ET
+Q
+BT 30 700 Tm <41> Tj ET";
+        let content_id = doc.add_object(Object::Stream(Stream::new(
+            dictionary! {},
+            content.to_vec(),
+        )));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Contents" => Object::Reference(content_id),
+            "Resources" => dictionary! {
+                "Font" => dictionary! {
+                    "F1" => Object::Reference(f1),
+                    "F2" => Object::Reference(f2),
+                },
+            },
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages_id = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Count" => Object::Integer(1),
+            "Kids" => vec![Object::Reference(page_id)],
+        });
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+
+        let font_cmaps = FontCMaps::from_doc(&doc);
+        let ((items, _, _), _, _, _) = extract_page_text_items(
+            &doc,
+            page_id,
+            1,
+            &font_cmaps,
+            false,
+            &mut FontStyleCache::new(),
+            &mut FormWalkBudget::new(),
+        )
+        .unwrap();
+        let text = items
+            .iter()
+            .map(|item| item.text.as_str())
+            .collect::<String>();
+
+        assert_eq!(text, "XYX");
+    }
+
+    /// Build a one-page document whose F1 font maps bytes 41-44 to Hebrew
+    /// שלום letters (41→ש 42→ל 43→ו 44→ם) via ToUnicode, run extraction, and
+    /// return the items.
+    fn extract_hebrew_items(content: &[u8]) -> Vec<TextItem> {
+        extract_hebrew_items_with(content, false)
+    }
+
+    /// `extract_hebrew_items` with invisible (render mode 3) text included,
+    /// as the invisible-layer retry reads it.
+    fn extract_hebrew_items_with(content: &[u8], include_invisible: bool) -> Vec<TextItem> {
+        extract_items_with_cmap(content, HEBREW_CMAP, include_invisible)
+    }
+
+    const HEBREW_CMAP: &[u8] = br#"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Test-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<00> <FF>
+endcodespacerange
+4 beginbfchar
+<41> <05E9>
+<42> <05DC>
+<43> <05D5>
+<44> <05DD>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end"#;
+
+    /// A page with `F1`, a TrueType font WITHOUT width metrics whose
+    /// ToUnicode is `cmap`, `F2`, a measured 600-unit Helvetica, and `F3`,
+    /// the same glyphs as `F1` with 500-unit widths.
+    fn extract_items_with_cmap(
+        content: &[u8],
+        cmap: &[u8],
+        include_invisible: bool,
+    ) -> Vec<TextItem> {
+        extract_items_with_cmap_and_form(content, cmap, None, include_invisible)
+    }
+
+    /// [`extract_items_with_cmap`] with an optional Form XObject `X1`
+    /// holding `form`, drawn with the page's fonts.
+    fn extract_items_with_cmap_and_form(
+        content: &[u8],
+        cmap: &[u8],
+        form: Option<&[u8]>,
+        include_invisible: bool,
+    ) -> Vec<TextItem> {
+        use crate::tounicode::FontCMaps;
+        use lopdf::{dictionary, Object, Stream};
+
+        let mut doc = lopdf::Document::new();
+        let cmap_id = doc.add_object(Object::Stream(Stream::new(dictionary! {}, cmap.to_vec())));
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "TrueType",
+            "BaseFont" => "TestHebrew",
+            "ToUnicode" => Object::Reference(cmap_id),
+        });
+        let widths: Vec<Object> = (0..=255).map(|_| 600.into()).collect();
+        let measured_font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "FirstChar" => 0,
+            "LastChar" => 255,
+            "Widths" => Object::Array(widths),
+        });
+        let measured_hebrew_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "TrueType",
+            "BaseFont" => "TestHebrew",
+            "FirstChar" => 65,
+            "LastChar" => 68,
+            "Widths" => Object::Array(vec![500.into(), 500.into(), 500.into(), 500.into()]),
+            "ToUnicode" => Object::Reference(cmap_id),
+        });
+        let fonts = || {
+            dictionary! {
+                "F1" => Object::Reference(font_id),
+                "F2" => Object::Reference(measured_font_id),
+                "F3" => Object::Reference(measured_hebrew_id),
+            }
+        };
+        let mut resources = dictionary! { "Font" => fonts() };
+        if let Some(form) = form {
+            let form_id = doc.add_object(Object::Stream(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Form",
+                    "BBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                    "Resources" => dictionary! { "Font" => fonts() },
+                },
+                form.to_vec(),
+            )));
+            resources.set(
+                "XObject",
+                dictionary! { "X1" => Object::Reference(form_id) },
+            );
+        }
+        let content_id = doc.add_object(Object::Stream(Stream::new(
+            dictionary! {},
+            content.to_vec(),
+        )));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Contents" => Object::Reference(content_id),
+            "Resources" => resources,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages_id = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Count" => Object::Integer(1),
+            "Kids" => vec![Object::Reference(page_id)],
+        });
+        let catalog = dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        };
+        doc.add_object(catalog);
+
+        let font_cmaps = FontCMaps::from_doc(&doc);
+        let ((items, _, _), _, _, _) = extract_page_text_items(
+            &doc,
+            page_id,
+            1,
+            &font_cmaps,
+            include_invisible,
+            &mut FontStyleCache::new(),
+            &mut FormWalkBudget::new(),
+        )
+        .unwrap();
+        items
+    }
+
+    const SHALOM_LOGICAL: &str = "\u{05E9}\u{05DC}\u{05D5}\u{05DD}"; // שלום
+
+    #[test]
+    fn items_carry_family_name_and_resource_tag() {
+        // `font` is the resolved /BaseFont family name; `font_tag` keeps the
+        // raw page resource tag so consumers can partition by font program
+        // even when two resources share a family.
+        let content = b"BT /F1 12 Tf 100 700 Tm <44434241> Tj ET";
+        let items = extract_hebrew_items(content);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].font, "TestHebrew");
+        assert_eq!(items[0].font_tag, "F1");
+    }
+
+    #[test]
+    fn visual_order_hebrew_ops_are_reversed() {
+        // Two show ops on one baseline painted left-to-right, each holding
+        // the visual (reversed) string — the shaped-visible-text convention.
+        let content = b"BT /F1 12 Tf 100 700 Tm <44434241> Tj 60 0 Td <44434241> Tj ET";
+        let items = extract_hebrew_items(content);
+        assert_eq!(items.len(), 2);
+        for item in &items {
+            assert_eq!(item.text, SHALOM_LOGICAL, "visual run must be reversed");
+        }
+    }
+
+    #[test]
+    fn invisible_logical_order_hebrew_ops_stay_logical() {
+        // Two invisible show ops positioned right-to-left, each already in
+        // reading order — the OCR-text-layer convention, read with the
+        // invisible layer included. Their runs display nothing and cast no
+        // visual-storage vote: they must NOT be reversed.
+        let content =
+            b"BT 3 Tr /F1 12 Tf 1 0 0 1 160 700 Tm <41424344> Tj -60 0 Td <41424344> Tj ET";
+        let items = extract_hebrew_items_with(content, true);
+        assert_eq!(items.len(), 2);
+        for item in &items {
+            assert_eq!(
+                item.text, SHALOM_LOGICAL,
+                "logical run must not be reversed"
+            );
+        }
+    }
+
+    #[test]
+    fn visual_order_hebrew_ops_shown_in_reading_order_are_reversed() {
+        // Two visible show ops positioned right-to-left — shown in reading
+        // order — each holding the visual (reversed) string painted
+        // forwards: the walk alone would read as logical storage, but a
+        // visible run of several letters painted forwards can only be
+        // visual storage, so each run is reversed.
+        let content = b"BT /F1 12 Tf 1 0 0 1 160 700 Tm <44434241> Tj -60 0 Td <44434241> Tj ET";
+        let items = extract_hebrew_items(content);
+        assert_eq!(items.len(), 2);
+        for item in &items {
+            assert_eq!(item.text, SHALOM_LOGICAL, "visual run must be reversed");
+        }
+    }
+
+    #[test]
+    fn white_logical_order_hebrew_ops_cast_no_visual_vote() {
+        // White text is not seen: like an invisible layer, logical-order
+        // runs placed right to left in white cast no visual-storage vote
+        // and keep their reading.
+        let content =
+            b"BT 1 g /F1 12 Tf 1 0 0 1 160 700 Tm <41424344> Tj -60 0 Td <41424344> Tj ET";
+        let items = extract_hebrew_items(content);
+        assert_eq!(items.len(), 2);
+        for item in &items {
+            assert_eq!(
+                item.text, SHALOM_LOGICAL,
+                "white logical run must not be reversed"
+            );
+        }
+    }
+
+    #[test]
+    fn a_form_inherits_the_pages_fill_for_the_storage_vote() {
+        // `1 g` set by the page before `Do`: the form's runs paint white too
+        // — hidden, like white text the form sets itself — so they are
+        // neither extracted nor counted as visual-storage votes. Once the
+        // form sets its own black fill its runs count again: visual-order
+        // runs shown in reading order are turned round.
+        let logical = b"BT /F1 12 Tf 1 0 0 1 160 700 Tm <41424344> Tj -60 0 Td <41424344> Tj ET";
+        let items =
+            extract_items_with_cmap_and_form(b"1 g q /X1 Do Q", HEBREW_CMAP, Some(logical), false);
+        assert!(items.is_empty(), "{items:?}");
+        let visual = b"0 g BT /F1 12 Tf 1 0 0 1 160 700 Tm <44434241> Tj -60 0 Td <44434241> Tj ET";
+        let items =
+            extract_items_with_cmap_and_form(b"1 g q /X1 Do Q", HEBREW_CMAP, Some(visual), false);
+        let texts: Vec<&str> = items.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(texts, [SHALOM_LOGICAL, SHALOM_LOGICAL]);
+    }
+
+    #[test]
+    fn a_white_fill_does_not_hide_stroked_runs_from_the_vote() {
+        // Stroked text (`1 Tr`) shows its stroke whatever the fill colour:
+        // under a white fill, visual-order runs shown in reading order still
+        // count as seen and are turned round.
+        let content =
+            b"BT 1 g 1 Tr /F1 12 Tf 1 0 0 1 160 700 Tm <44434241> Tj -60 0 Td <44434241> Tj ET";
+        let items = extract_hebrew_items(content);
+        let texts: Vec<&str> = items.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(texts, [SHALOM_LOGICAL, SHALOM_LOGICAL]);
+    }
+
+    #[test]
+    fn a_forms_stroked_text_under_the_pages_white_fill_stays_visible() {
+        // The inherited white fill hides only text painted with the fill: a
+        // form that strokes its text (`1 Tr`) under the page's `1 g` is
+        // extracted, and its visual-order run reads forwards.
+        let stroked = b"BT 1 Tr /F1 12 Tf 1 0 0 1 100 700 Tm <44434241> Tj ET";
+        let items =
+            extract_items_with_cmap_and_form(b"1 g q /X1 Do Q", HEBREW_CMAP, Some(stroked), false);
+        let texts: Vec<&str> = items.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(texts, [SHALOM_LOGICAL]);
+    }
+
+    #[test]
+    fn a_forms_clip_only_text_under_the_pages_white_fill_stays_hidden() {
+        // Clipping-only text (`7 Tr`) paints neither fill nor stroke: under
+        // the page's white fill a form's run stays hidden, as it was before
+        // the fill was inherited; under a black fill it is extracted as
+        // before.
+        let clip_only = b"BT 7 Tr /F1 12 Tf 1 0 0 1 100 700 Tm <44434241> Tj ET";
+        let items = extract_items_with_cmap_and_form(
+            b"1 g q /X1 Do Q",
+            HEBREW_CMAP,
+            Some(clip_only),
+            false,
+        );
+        assert!(items.is_empty(), "{items:?}");
+        let items = extract_items_with_cmap_and_form(
+            b"0 g q /X1 Do Q",
+            HEBREW_CMAP,
+            Some(clip_only),
+            false,
+        );
+        assert_eq!(items.len(), 1);
+    }
+
+    #[test]
+    fn runs_painted_outside_their_clip_cast_no_vote() {
+        // Visible visual-order runs parked outside their clip are left out
+        // of the page; they must not decide the storage order of the
+        // invisible logical-order layer that is on it.
+        let content =
+            b"q 0 0 10 10 re W n BT /F3 12 Tf 1 0 0 1 100 700 Tm <44434241> Tj 60 0 Td <44434241> Tj ET Q \
+            BT 3 Tr /F1 12 Tf 1 0 0 1 160 600 Tm <41424344> Tj -60 0 Td <41424344> Tj ET";
+        let items = extract_hebrew_items_with(content, true);
+        let texts: Vec<&str> = items.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(texts, [SHALOM_LOGICAL, SHALOM_LOGICAL]);
+    }
+
+    #[test]
+    fn clipped_runs_cast_no_logical_vote_either() {
+        // Two runs parked outside their clip whose arrays move the pen
+        // backwards past the painted glyphs — logical-storage evidence —
+        // are left out of the page, so they must not turn the visible
+        // visual-order runs on it into logical storage.
+        let content =
+            b"q 0 0 10 10 re W n BT /F3 12 Tf 1 0 0 1 400 700 Tm [<4142> 1200 <4344>] TJ ET Q \
+            q 0 0 10 10 re W n BT /F3 12 Tf 1 0 0 1 400 650 Tm [<4142> 1200 <4344>] TJ ET Q \
+            BT /F1 12 Tf 1 0 0 1 100 500 Tm <44434241> Tj 60 0 Td <44434241> Tj ET";
+        let items = extract_hebrew_items(content);
+        let texts: Vec<&str> = items.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(texts, [SHALOM_LOGICAL, SHALOM_LOGICAL]);
+    }
+
+    #[test]
+    fn font_without_widths_marks_the_advance_unknown() {
+        // The Hebrew test font carries no /Widths: the run's box is the em
+        // alone and `advance_known` says so, instead of a zero width that
+        // could also mean a genuine zero advance.
+        let items = extract_hebrew_items(b"BT /F1 12 Tf 100 700 Td <41424344> Tj ET");
+        assert_eq!(items.len(), 1);
+        assert!(!items[0].advance_known);
+        // Four glyphs at 12pt: a 24pt estimate laid along the baseline.
+        assert_eq!((items[0].width, items[0].height), (24.0, 12.0));
+    }
+
+    #[test]
+    fn width_less_estimate_counts_painted_glyphs_not_decoded_characters() {
+        // One code whose ToUnicode entry is the two-letter "fi": the box is
+        // one glyph's half em, not two characters' worth.
+        const LIGATURE_CMAP: &[u8] = br#"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Test-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<00> <FF>
+endcodespacerange
+1 beginbfchar
+<45> <00660069>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end"#;
+        let items =
+            extract_items_with_cmap(b"BT /F1 12 Tf 100 700 Td <45> Tj ET", LIGATURE_CMAP, false);
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].text, "fi");
+        assert!(!items[0].advance_known);
+        assert_eq!(items[0].width, 6.0);
+    }
+
+    #[test]
+    fn width_less_runs_lay_out_along_their_estimates() {
+        // Without width metrics the cursor moves by the estimate the box
+        // carries, so the next show operator starts where this one's estimate
+        // ends instead of on top of it — for `Tj` and `TJ` alike. The runs
+        // abut, so they merge into one word whose box spans both estimates
+        // (overlapping runs would have stayed apart).
+        let items = extract_hebrew_items(b"BT /F1 12 Tf 100 700 Td <4142> Tj <4344> Tj ET");
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!((items[0].x, items[0].width), (100.0, 24.0));
+        let items = extract_hebrew_items(b"BT /F1 12 Tf 100 700 Td [<4142> <4344>] TJ <41> Tj ET");
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!((items[0].x, items[0].width), (100.0, 30.0));
+    }
+
+    #[test]
+    fn actual_text_span_is_sized_by_the_font_that_painted_it() {
+        // The span's glyphs are painted with the measured F2, then the stream
+        // selects the width-less F1 before EMC: the displacement those glyphs
+        // produced is a measurement and must not give way to an estimate.
+        let items = extract_hebrew_items(
+            b"BT /F2 12 Tf 100 700 Td /Span <</ActualText (AB) >> BDC (AB) Tj /F1 12 Tf EMC ET",
+        );
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].text, "AB");
+        assert!(items[0].advance_known);
+        assert!(
+            (items[0].width - 14.4).abs() < 1e-3,
+            "width = {}",
+            items[0].width
+        );
+    }
+
+    #[test]
+    fn actual_text_span_painted_with_mixed_fonts_is_estimated() {
+        // One glyph from the measured F2, one from the width-less F1: the
+        // displacement covers only the first, so the whole span is estimated
+        // from its two painted glyphs and says so.
+        let items = extract_hebrew_items(
+            b"BT /F2 12 Tf 100 700 Td /Span <</ActualText (Ab) >> BDC (A) Tj /F1 12 Tf <41> Tj EMC ET",
+        );
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].text, "Ab");
+        assert!(!items[0].advance_known);
+        assert_eq!(items[0].width, 12.0);
+    }
+
+    #[test]
+    fn actual_text_span_without_glyphs_keeps_its_displacement() {
+        // Nothing painted inside the span: there is no glyph count to
+        // estimate from, and the replacement string is not a stand-in for
+        // one — the item carries the (zero) displacement as a measurement.
+        let items =
+            extract_hebrew_items(b"BT /F1 12 Tf 100 700 Td /Span <</ActualText (x) >> BDC EMC ET");
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].text, "x");
+        assert!(items[0].advance_known);
+        assert_eq!(items[0].width, 0.0);
+    }
+
+    #[test]
+    fn width_less_estimates_include_character_and_word_spacing() {
+        // `Tc` adds to every code and `Tw` to every single-byte space, as the
+        // width formula does: 3 codes × (6 + 2) + one space × 5 = 29pt for
+        // the first run, 6 + 2 = 8pt for the second, and the cursor moves by
+        // the same amounts. Page extraction merges adjacent items, so the two
+        // runs — contiguous at 129pt — come back as one item whose box is
+        // exactly the sum of both estimates and whose text gains no space at
+        // the seam; had the cursor stayed put, the second run would overlap
+        // the first and the merge would have kept them apart.
+        const LATIN_CMAP: &[u8] = br#"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Test-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<00> <FF>
+endcodespacerange
+4 beginbfchar
+<20> <0020>
+<41> <0041>
+<42> <0042>
+<43> <0043>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end"#;
+        let items = extract_items_with_cmap(
+            b"BT /F1 12 Tf 2 Tc 5 Tw 100 700 Td <412042> Tj <43> Tj ET",
+            LATIN_CMAP,
+            false,
+        );
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].text, "A BC");
+        assert!(!items[0].advance_known);
+        assert_eq!((items[0].x, items[0].width), (100.0, 37.0));
+    }
+
+    #[test]
+    fn actual_text_span_estimate_follows_each_runs_size_and_spacing() {
+        // Two width-less runs inside one span at different sizes with `Tc`
+        // and `Tw` set: one code at 12pt (6 + 2), then a space and a code at
+        // 24pt (2 × (12 + 2) + one space × 5) — 8 + 33 = 41pt, not one size
+        // for all three codes.
+        let items = extract_hebrew_items(
+            b"BT /F1 12 Tf 2 Tc 5 Tw 100 700 Td /Span <</ActualText (AB C) >> BDC <41> Tj /F1 24 Tf <2042> Tj EMC ET",
+        );
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].text, "AB C");
+        assert!(!items[0].advance_known);
+        assert!(
+            (items[0].width - 41.0).abs() < 1e-3,
+            "width = {}",
+            items[0].width
+        );
+    }
+
+    #[test]
+    fn metric_less_tj_with_negative_font_size_keeps_its_signed_estimate() {
+        // Two codes at `-12 Tf` without metrics: the estimate is -12pt, the
+        // run reads backwards from its origin with its glyphs below the
+        // baseline, and the box says so.
+        let items = extract_hebrew_items(b"BT /F1 -12 Tf 100 700 Td [<4142>] TJ ET");
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert!(!items[0].advance_known);
+        assert_eq!((items[0].x, items[0].width), (88.0, 12.0));
+        assert_eq!((items[0].y, items[0].height), (688.0, 12.0));
+        assert_eq!(items[0].rotation, 180.0);
+    }
+
+    #[test]
+    fn actual_text_on_a_width_less_font_is_estimated_from_painted_glyphs() {
+        // The text matrix never moves for a font without widths, so the
+        // ActualText span's zero displacement must not pass for a genuine
+        // zero advance — and the estimate follows the four painted glyphs,
+        // not the fourteen-character replacement.
+        let items = extract_hebrew_items(
+            b"BT /F1 12 Tf 100 700 Td /Span <</ActualText (Shalom Alaikum) >> BDC <41424344> Tj EMC ET",
+        );
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text, "Shalom Alaikum");
+        assert!(!items[0].advance_known);
+        assert_eq!(items[0].width, 24.0);
+    }
+
+    #[test]
+    fn rotated_hebrew_ops_stay_neutral() {
+        // 90°-rotated text matrix: the advance has no horizontal component,
+        // so the run carries no storage-order evidence and must pass through
+        // unreversed. The font has no widths, so the run's extent along the
+        // (vertical) baseline is the estimate: four glyphs × 6pt.
+        let content = b"BT /F1 12 Tf 0 1 -1 0 100 700 Tm <41424344> Tj ET";
+        let items = extract_hebrew_items(content);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text, SHALOM_LOGICAL);
+        assert!(!items[0].advance_known);
+        assert_eq!(
+            (items[0].x, items[0].y, items[0].width, items[0].height),
+            (88.0, 700.0, 12.0, 24.0)
+        );
+    }
+
+    #[test]
+    fn tj_backward_jump_marks_logical_storage() {
+        // A single TJ whose positive offset moves the pen backward past the
+        // painted glyphs: logical-order storage positioning runs
+        // right-to-left inside one op. No reversal.
+        let content = b"BT /F1 12 Tf 160 700 Tm [<41424344> 6000 <41424344>] TJ ET";
+        let items = extract_hebrew_items(content);
+        assert!(!items.is_empty());
+        for item in &items {
+            assert!(
+                item.text.contains(SHALOM_LOGICAL),
+                "backward-jump TJ must not be reversed: {:?}",
+                item.text
+            );
+        }
+    }
 
     #[test]
     fn test_strip_pdf_comments() {
@@ -3049,7 +4681,445 @@ mod tests {
         assert_eq!(output, b"(x\\\\) Tj  \nET\n");
     }
 
+    #[test]
+    fn oversized_content_stream_skips_extraction() {
+        let mut content =
+            Vec::with_capacity((super::super::content_decode::MAX_PAGE_OPERATIONS + 1) * 2);
+        for _ in 0..=super::super::content_decode::MAX_PAGE_OPERATIONS {
+            content.extend_from_slice(b"q\n");
+        }
+        content.extend_from_slice(b"BT /F1 12 Tf 72 720 Td (Hello) Tj ET\n");
+        let items = extract_simple_items(&content);
+        assert!(
+            items.is_empty(),
+            "pages over the operator cap must not be decoded"
+        );
+    }
+
     // ── Rotated-run geometry ─────────────────────────────────────────────
+
+    const UPRIGHT_BODY: &str = "BT /F1 12 Tf 72 700 Td (Body line one) Tj ET
+BT /F1 12 Tf 72 686 Td (Body line two) Tj ET
+BT /F1 12 Tf 72 672 Td (Body line three) Tj ET
+";
+
+    /// Three upright lines keep the page from being classified as rotated,
+    /// so `extra_ops` is measured in plain page coordinates.
+    fn upright_page_with(extra_ops: &str) -> Vec<TextItem> {
+        extract_simple_items(format!("{UPRIGHT_BODY}{extra_ops}").as_bytes())
+    }
+
+    fn find_item<'a>(items: &'a [TextItem], text: &str) -> &'a TextItem {
+        items
+            .iter()
+            .find(|item| item.text == text)
+            .unwrap_or_else(|| {
+                let found: Vec<&String> = items.iter().map(|i| &i.text).collect();
+                panic!("no item {text:?} in {found:?}")
+            })
+    }
+
+    fn assert_close(actual: f32, expected: f32, what: &str) {
+        assert!(
+            (actual - expected).abs() < 0.01,
+            "{what} = {actual}, expected {expected}"
+        );
+    }
+
+    #[test]
+    fn rotated_ccw_run_gets_tall_thin_box() {
+        // A 20pt arXiv-style stamp reading bottom-to-top along the left
+        // margin: 16 glyphs × 0.6em = 192pt of advance running up the page,
+        // glyph tops facing left. Projecting the advance onto x used to
+        // leave it `width == 0`.
+        let items = upright_page_with("BT /F1 20 Tf 0 1 -1 0 32 200 Tm (arXiv:2301.00001) Tj ET");
+        let stamp = find_item(&items, "arXiv:2301.00001");
+        assert_close(stamp.rotation, 90.0, "rotation");
+        assert!(!stamp.is_horizontal());
+        assert_close(stamp.x, 12.0, "x");
+        assert_close(stamp.y, 200.0, "y");
+        assert_close(stamp.width, 20.0, "width");
+        assert_close(stamp.height, 192.0, "height");
+        assert_close(stamp.font_size, 20.0, "font_size");
+        assert!(stamp.advance_known);
+
+        // Upright text keeps its historical box: baseline y, em height,
+        // advance width, no rotation.
+        let body = find_item(&items, "Body line one");
+        assert_eq!(body.rotation, 0.0);
+        assert!(body.is_horizontal());
+        assert_close(body.x, 72.0, "x");
+        assert_close(body.y, 700.0, "y");
+        assert_close(body.width, 13.0 * 7.2, "width");
+        assert_close(body.height, 12.0, "height");
+    }
+
+    #[test]
+    fn rotated_cw_run_box_hangs_below_its_start() {
+        // Top-to-bottom text (270°): the advance runs down the page and the
+        // glyph tops face right.
+        let items = upright_page_with("BT /F1 10 Tf 0 -1 1 0 580 700 Tm (HEADER) Tj ET");
+        let header = find_item(&items, "HEADER");
+        assert_close(header.rotation, 270.0, "rotation");
+        assert!(!header.is_horizontal());
+        assert_close(header.x, 580.0, "x");
+        assert_close(header.width, 10.0, "width");
+        assert_close(header.y, 700.0 - 36.0, "y");
+        assert_close(header.height, 36.0, "height");
+    }
+
+    #[test]
+    fn upside_down_run_box_covers_its_glyphs() {
+        let items = upright_page_with("BT /F1 10 Tf -1 0 0 -1 300 400 Tm (FLIP) Tj ET");
+        let flip = find_item(&items, "FLIP");
+        assert_close(flip.rotation, 180.0, "rotation");
+        assert!(flip.is_horizontal());
+        // 4 × 6pt of advance running left; the glyphs hang below the baseline.
+        assert_close(flip.x, 276.0, "x");
+        assert_close(flip.width, 24.0, "width");
+        assert_close(flip.y, 390.0, "y");
+        assert_close(flip.height, 10.0, "height");
+    }
+
+    /// A page whose only font is a dvips/PK-style Type3 font: `FontMatrix
+    /// [1 0 0 -1 0 0]`, glyphs measured in device pixels (a 100-unit em,
+    /// 50-unit advances), shown at 0.12pt per pixel through the text matrix.
+    fn type3_doc_with_content(content: &[u8]) -> (lopdf::Document, lopdf::ObjectId) {
+        use lopdf::{dictionary, Object, Stream};
+
+        let mut doc = lopdf::Document::new();
+        let widths: Vec<Object> = (0..=255).map(|_| 50.into()).collect();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type3",
+            "FontMatrix" => vec![1.into(), 0.into(), 0.into(), Object::Real(-1.0), 0.into(), 0.into()],
+            "FontBBox" => vec![0.into(), Object::Integer(-25), 60.into(), 75.into()],
+            "CharProcs" => dictionary! {},
+            "Encoding" => dictionary! {
+                "Type" => "Encoding",
+                "Differences" => vec![
+                    72.into(), Object::Name(b"H".to_vec()),
+                    69.into(), Object::Name(b"E".to_vec()),
+                    76.into(), Object::Name(b"L".to_vec()),
+                    79.into(), Object::Name(b"O".to_vec()),
+                ],
+            },
+            "FirstChar" => 0,
+            "LastChar" => 255,
+            "Widths" => Object::Array(widths),
+            "Resources" => dictionary! {},
+        });
+        let content_id = doc.add_object(Object::Stream(Stream::new(
+            dictionary! {},
+            content.to_vec(),
+        )));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Contents" => Object::Reference(content_id),
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "T1" => Object::Reference(font_id) },
+            },
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages_id = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Count" => Object::Integer(1),
+            "Kids" => vec![Object::Reference(page_id)],
+        });
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+        (doc, page_id)
+    }
+
+    #[test]
+    fn dvips_type3_text_keeps_its_box_above_the_baseline() {
+        // dvips: `/T1 1 Tf` with the pixel size in a y-flipped text matrix,
+        // undone by the font's mirrored FontMatrix. The 100-pixel em renders
+        // at 12pt; 5 glyphs × 50 pixels × 0.12pt = 30pt of advance.
+        use crate::tounicode::FontCMaps;
+
+        let (doc, page_id) =
+            type3_doc_with_content(b"BT /T1 1 Tf 0.12 0 0 -0.12 100 500 Tm (HELLO) Tj ET");
+        let font_cmaps = FontCMaps::from_doc(&doc);
+        let ((items, _, _), _, _, _) = extract_page_text_items(
+            &doc,
+            page_id,
+            1,
+            &font_cmaps,
+            false,
+            &mut FontStyleCache::new(),
+            &mut FormWalkBudget::new(),
+        )
+        .unwrap();
+        let hello = find_item(&items, "HELLO");
+        assert_eq!(hello.rotation, 0.0);
+        assert_close(hello.x, 100.0, "x");
+        assert_close(hello.y, 500.0, "y");
+        assert_close(hello.width, 30.0, "width");
+        assert_close(hello.height, 12.0, "height");
+    }
+
+    #[test]
+    fn mirrored_text_matrix_keeps_glyphs_above_the_baseline() {
+        // `[-1 0 0 1]`: the advance runs towards -x but the glyphs still
+        // stand on the baseline. 3 glyphs × 7.2pt = 21.6pt, running left. A
+        // reflection has no rotation, so the run reports how its glyphs
+        // stand — upright — and merging, decoration, and line grouping treat
+        // it as the upright run it looks like.
+        let items = upright_page_with("BT /F1 12 Tf -1 0 0 1 300 500 Tm (ABC) Tj ET");
+        let abc = find_item(&items, "ABC");
+        assert_close(abc.rotation, 0.0, "rotation");
+        assert!(abc.is_upright());
+        assert_close(abc.x, 300.0 - 21.6, "x");
+        assert_close(abc.y, 500.0, "y");
+        assert_close(abc.width, 21.6, "width");
+        assert_close(abc.height, 12.0, "height");
+    }
+
+    #[test]
+    fn negative_font_size_turns_the_run_around() {
+        // `-12 Tf` negates the glyph matrix: the run reads towards -x with
+        // its glyphs hanging below the baseline, exactly like a 180° turn,
+        // and its size is still 12pt.
+        let items = upright_page_with("BT /F1 -12 Tf 1 0 0 1 100 700 Tm (HELLO) Tj ET");
+        let hello = find_item(&items, "HELLO");
+        assert_close(hello.rotation, 180.0, "rotation");
+        assert_close(hello.font_size, 12.0, "font_size");
+        assert_close(hello.x, 64.0, "x");
+        assert_close(hello.width, 36.0, "width");
+        assert_close(hello.y, 688.0, "y");
+        assert_close(hello.height, 12.0, "height");
+        assert!(hello.advance_known);
+    }
+
+    #[test]
+    fn negative_font_size_vertical_runs_vote_with_their_turned_direction() {
+        // `-12 Tf` on a bottom-to-top matrix reads top-to-bottom: the page
+        // vote must follow the items (270° before the turn), so the frame
+        // turns clockwise and the runs come out upright — not the other way.
+        let content = b"BT /F1 -12 Tf 0 1 -1 0 100 100 Tm (UP) Tj ET
+BT /F1 -12 Tf 0 1 -1 0 130 100 Tm [(UP)] TJ ET
+BT /F1 -12 Tf 0 1 -1 0 160 100 Tm (UP) ' ET";
+        let (items, page_rotation) = extract_simple_page(content);
+        assert_eq!(page_rotation, PageRotation::Cw);
+        assert_eq!(items.len(), 3, "{items:?}");
+        for item in &items {
+            assert_close(item.rotation, 0.0, "rotation");
+            assert_close(item.font_size, 12.0, "font_size");
+        }
+    }
+
+    #[test]
+    fn actual_text_span_votes_and_sizes_with_the_size_that_painted_it() {
+        // Each span paints its glyphs at `-12 Tf` (reading top-to-bottom on
+        // this bottom-to-top matrix) and then selects `12 Tf` before EMC. The
+        // vote, the turn, and the size follow the painting size: the page
+        // turns clockwise and the replacements come out upright at 12pt.
+        let content = b"BT /F1 -12 Tf 0 1 -1 0 100 100 Tm /Span <</ActualText (Up) >> BDC (UP) Tj /F1 12 Tf EMC ET
+BT /F1 -12 Tf 0 1 -1 0 130 100 Tm /Span <</ActualText (Up) >> BDC (UP) Tj /F1 12 Tf EMC ET";
+        let (items, page_rotation) = extract_simple_page(content);
+        assert_eq!(page_rotation, PageRotation::Cw);
+        assert_eq!(items.len(), 2, "{items:?}");
+        for item in &items {
+            assert_eq!(item.text, "Up");
+            assert_close(item.rotation, 0.0, "rotation");
+            assert_close(item.font_size, 12.0, "font_size");
+            assert!(item.advance_known);
+        }
+    }
+
+    #[test]
+    fn actual_text_span_captures_its_state_at_the_first_painted_glyph() {
+        // An empty `Tj` and a numeric-only `TJ` at 12pt precede the glyphs,
+        // which are painted at 24pt after the cursor moved 6pt: the
+        // replacement takes the painting size and position, not the state of
+        // the shows that painted nothing.
+        let (items, _) = extract_simple_page(
+            b"BT /F1 12 Tf 100 700 Td /Span <</ActualText (AB) >> BDC () Tj [-500] TJ /F1 24 Tf (AB) Tj EMC ET",
+        );
+        let ab = find_item(&items, "AB");
+        assert_close(ab.font_size, 24.0, "font_size");
+        assert_close(ab.x, 106.0, "x");
+        assert_close(ab.width, 28.8, "width");
+        assert!(ab.advance_known);
+    }
+
+    #[test]
+    fn rotated_tj_run_boxes_cover_the_whole_advance() {
+        // A vertical TJ with a 6em positioning gap: whether or not the gap
+        // splits the array into sub-runs, every box sits on the em column
+        // left of the baseline and together they span the full advance
+        // (2 glyphs + 60pt gap + 2 glyphs = 84pt).
+        let items = upright_page_with("BT /F1 10 Tf 0 1 -1 0 40 100 Tm [(AB) -6000 (CD)] TJ ET");
+        let runs: Vec<&TextItem> = items.iter().filter(|i| i.font_size == 10.0).collect();
+        assert!(!runs.is_empty());
+        for run in &runs {
+            assert_close(run.rotation, 90.0, "rotation");
+            assert_close(run.x, 30.0, "x");
+            assert_close(run.width, 10.0, "width");
+        }
+        let bottom = runs.iter().map(|r| r.y).fold(f32::INFINITY, f32::min);
+        let top = runs
+            .iter()
+            .map(|r| r.y + r.height)
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert_close(bottom, 100.0, "bottom");
+        assert_close(top, 184.0, "top");
+    }
+
+    #[test]
+    fn actual_text_on_rotated_run_gets_tall_box() {
+        let items = upright_page_with(
+            "BT /F1 10 Tf 0 1 -1 0 40 100 Tm /Span <</ActualText (Stamp) >> BDC (STAMP) Tj EMC ET",
+        );
+        let stamp = find_item(&items, "Stamp");
+        assert_close(stamp.rotation, 90.0, "rotation");
+        assert_close(stamp.x, 30.0, "x");
+        assert_close(stamp.width, 10.0, "width");
+        assert_close(stamp.y, 100.0, "y");
+        assert_close(stamp.height, 30.0, "height");
+    }
+
+    #[test]
+    fn actual_text_width_follows_scaled_text_matrix() {
+        // `/F1 1 Tf` with the size carried by Tm ([12 0 0 12]): the advance
+        // is in tm[0]-scaled units. The old tm[4]-delta × device-scale
+        // formula applied the scale twice and reported a 432pt-wide "Hello".
+        let items = upright_page_with(
+            "BT /F1 1 Tf 12 0 0 12 72 500 Tm /Span <</ActualText (Hello) >> BDC (Hello) Tj EMC ET",
+        );
+        let hello = find_item(&items, "Hello");
+        assert_eq!(hello.rotation, 0.0);
+        assert_close(hello.x, 72.0, "x");
+        assert_close(hello.y, 500.0, "y");
+        assert_close(hello.width, 36.0, "width");
+        assert_close(hello.height, 12.0, "height");
+    }
+
+    #[test]
+    fn rotated_page_correction_keeps_real_advance_and_rebases_rotation() {
+        let content = b"BT /F1 12 Tf 0 1 -1 0 200 100 Tm (HELLO) Tj ET
+BT /F1 12 Tf 0 1 -1 0 240 100 Tm (WORLD) Tj ET";
+        let items = extract_simple_items(content);
+        let hello = find_item(&items, "HELLO");
+        // Corrected frame: x = run start (old y), y = -(baseline x), width =
+        // the real 5 × 7.2pt advance instead of a character-count estimate,
+        // em height, and the dominant runs now read as horizontal.
+        assert_eq!(hello.rotation, 0.0);
+        assert!(hello.is_horizontal());
+        assert_close(hello.x, 100.0, "x");
+        assert_close(hello.y, -200.0, "y");
+        assert_close(hello.width, 36.0, "width");
+        assert_close(hello.height, 12.0, "height");
+        let world = find_item(&items, "WORLD");
+        assert_close(world.y, -240.0, "y");
+    }
+
+    fn extract_simple_page(content: &[u8]) -> (Vec<TextItem>, PageRotation) {
+        use crate::tounicode::FontCMaps;
+
+        let (doc, page_id) = simple_doc_with_content(content);
+        let font_cmaps = FontCMaps::from_doc(&doc);
+        let ((items, _, _), _, page_rotation, _) = extract_page_text_items(
+            &doc,
+            page_id,
+            1,
+            &font_cmaps,
+            false,
+            &mut FontStyleCache::new(),
+            &mut FormWalkBudget::new(),
+        )
+        .unwrap();
+        (items, page_rotation)
+    }
+
+    #[test]
+    fn clockwise_page_is_turned_so_its_runs_read_left_to_right() {
+        // Top-to-bottom runs (Tm = [0 -1 1 0]): "HELLO" then "WORLD" run down
+        // the page at x = 200, the next line sits to the LEFT at x = 180.
+        // Turning the frame clockwise must keep reading order and stack the
+        // lines top-down — the old fixed counter-clockwise turn mirrored
+        // both.
+        let content = b"BT /F1 12 Tf 0 -1 1 0 200 700 Tm (HELLO) Tj ET
+BT /F1 12 Tf 0 -1 1 0 200 650 Tm (WORLD) Tj ET
+BT /F1 12 Tf 0 -1 1 0 180 700 Tm (SECOND) Tj ET";
+        let (items, page_rotation) = extract_simple_page(content);
+        assert_eq!(page_rotation, PageRotation::Cw);
+        let hello = find_item(&items, "HELLO");
+        let world = find_item(&items, "WORLD");
+        let second = find_item(&items, "SECOND");
+        for item in [hello, world, second] {
+            assert_eq!(item.rotation, 0.0, "{}", item.text);
+            assert!(item.is_horizontal());
+            assert_close(item.height, 12.0, "height");
+        }
+        // Corrected frame: x = -(run end), y = baseline x, width = advance.
+        assert_close(hello.x, -700.0, "x");
+        assert_close(hello.y, 200.0, "y");
+        assert_close(hello.width, 36.0, "width");
+        assert_close(world.x, -650.0, "x");
+        assert_close(world.y, 200.0, "y");
+        assert!(hello.x < world.x, "reading order must be preserved");
+        assert_close(second.x, -700.0, "x");
+        assert_close(second.y, 180.0, "y");
+        assert!(second.y < hello.y, "the next line must stack below");
+    }
+
+    #[test]
+    fn diagonal_pages_are_not_turned() {
+        // Curved titles, watermarks, and callouts: runs 30° or 60° off the
+        // axes carry no cardinal direction to turn the page into, so they
+        // abstain from the vote and keep their own angle.
+        for (matrix, angle) in [
+            ("0.866 0.5 -0.5 0.866", 30.0),
+            ("0.5 0.866 -0.866 0.5", 60.0),
+        ] {
+            let content = format!(
+                "BT /F1 12 Tf {matrix} 100 500 Tm (ONE) Tj ET
+BT /F1 12 Tf {matrix} 100 560 Tm (TWO) Tj ET
+BT /F1 12 Tf {matrix} 100 620 Tm (THREE) Tj ET"
+            );
+            let (items, page_rotation) = extract_simple_page(content.as_bytes());
+            assert_eq!(page_rotation, PageRotation::Upright, "{angle}°");
+            assert_eq!(items.len(), 3);
+            for item in &items {
+                assert_close(item.rotation, angle, "rotation");
+            }
+        }
+    }
+
+    #[test]
+    fn evenly_split_vertical_runs_leave_the_page_in_its_own_frame() {
+        // One run reads up, one reads down: neither direction dominates, and
+        // turning either way would mirror half the page, so nothing turns.
+        let content = b"BT /F1 12 Tf 0 1 -1 0 100 100 Tm (UP) Tj ET
+BT /F1 12 Tf 0 -1 1 0 300 700 Tm (DOWN) Tj ET";
+        let (items, page_rotation) = extract_simple_page(content);
+        assert_eq!(page_rotation, PageRotation::Upright);
+        assert_close(find_item(&items, "UP").rotation, 90.0, "rotation");
+        assert_close(find_item(&items, "DOWN").rotation, 270.0, "rotation");
+    }
+
+    #[test]
+    fn upright_stray_on_clockwise_page_reports_90() {
+        let content = b"BT /F1 12 Tf 0 -1 1 0 200 700 Tm (HELLO) Tj ET
+BT /F1 12 Tf 0 -1 1 0 200 650 Tm (WORLD) Tj ET
+BT /F1 12 Tf 0 -1 1 0 180 700 Tm (SECOND) Tj ET
+BT /F1 10 Tf 300 30 Td (7) Tj ET";
+        let (items, page_rotation) = extract_simple_page(content);
+        assert_eq!(page_rotation, PageRotation::Cw);
+        let seven = find_item(&items, "7");
+        assert_close(seven.rotation, 90.0, "rotation");
+        assert!(!seven.is_horizontal());
+        // Old box (300, 30, 6 × 10): x = -(old top), y = old x, swapped.
+        assert_close(seven.x, -40.0, "x");
+        assert_close(seven.y, 300.0, "y");
+        assert_close(seven.width, 10.0, "width");
+        assert_close(seven.height, 6.0, "height");
+    }
 
     #[test]
     fn image_placeholders_keep_zero_rotation_on_rotated_pages() {
@@ -3118,6 +5188,31 @@ mod tests {
     }
 
     #[test]
+    fn lone_rotated_tj_split_at_a_gap_does_not_turn_the_page() {
+        // One rotated TJ with a 6em positioning gap yields two items but is
+        // a single show operator: a lone stamp, not a rotated page.
+        let (items, page_rotation) =
+            extract_simple_page(b"BT /F1 10 Tf 0 1 -1 0 40 100 Tm [(AB) -6000 (CD)] TJ ET");
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert_eq!(page_rotation, PageRotation::Upright);
+        assert!(items.iter().all(|i| (i.rotation - 90.0).abs() < 1e-3));
+    }
+
+    #[test]
+    fn whitespace_only_runs_do_not_vote_on_page_rotation() {
+        // A rotated word plus a rotated whitespace-only run: the latter
+        // produces no item, so it must not be the second vote that turns
+        // the page.
+        let (items, page_rotation) = extract_simple_page(
+            b"BT /F1 12 Tf 0 1 -1 0 200 100 Tm (HELLO) Tj ET
+BT /F1 12 Tf 0 1 -1 0 240 100 Tm (   ) Tj ET",
+        );
+        assert_eq!(page_rotation, PageRotation::Upright);
+        let hello = find_item(&items, "HELLO");
+        assert_close(hello.rotation, 90.0, "rotation");
+    }
+
+    #[test]
     fn single_rotated_run_next_to_an_image_does_not_turn_the_page() {
         let run = TextItem {
             baseline_shift: 0.0,
@@ -3161,5 +5256,606 @@ mod tests {
         assert_eq!(rotation, PageRotation::Upright);
         let kept = items.iter().find(|i| i.text == "stamp").unwrap();
         assert_eq!((kept.x, kept.y, kept.rotation), (run.x, run.y, 90.0));
+    }
+
+    #[test]
+    fn upright_stray_on_rotated_page_becomes_vertical_in_corrected_frame() {
+        // A page number set upright on a page whose text is rotated 90°:
+        // after correction it reads top-to-bottom and its box turns with it
+        // (old box (300, 30, 6 × 10) → x = old y, y = -(old right edge)).
+        let content = b"BT /F1 12 Tf 0 1 -1 0 200 100 Tm (HELLO) Tj ET
+BT /F1 12 Tf 0 1 -1 0 240 100 Tm (WORLD) Tj ET
+BT /F1 12 Tf 0 1 -1 0 280 100 Tm (AGAIN) Tj ET
+BT /F1 10 Tf 300 30 Td (7) Tj ET";
+        let items = extract_simple_items(content);
+        let seven = find_item(&items, "7");
+        assert_close(seven.rotation, 270.0, "rotation");
+        assert!(!seven.is_horizontal());
+        assert_close(seven.x, 30.0, "x");
+        assert_close(seven.y, -306.0, "y");
+        assert_close(seven.width, 10.0, "width");
+        assert_close(seven.height, 6.0, "height");
+    }
+
+    /// Word-per-`Tj` producers paint the separating space as its own run,
+    /// squeezed with a negative `Tc` (Helvetica here: 600/1000 em space,
+    /// `-6 Tc` leaves a 1.2pt gap at 12pt, under the 0.13 em word threshold,
+    /// so the merged item would otherwise read "forthe").
+    #[test]
+    fn squeezed_space_run_gives_previous_item_its_word_space() {
+        for (content, expected) in [
+            (
+                "BT /F1 12 Tf 72 700 Td (for) Tj -6 Tc ( ) Tj 0 Tc (the) Tj ET",
+                "for the",
+            ),
+            (
+                "BT /F1 12 Tf 72 700 Td [(for)] TJ -6 Tc [( )] TJ 0 Tc [(the)] TJ ET",
+                "for the",
+            ),
+            (
+                "BT /F1 12 Tf 72 700 Td 99 Tz (for) Tj -6 Tc ( ) Tj 0 Tc (the) Tj ET",
+                "for the",
+            ),
+            // Several squeezed runs are one space.
+            (
+                "BT /F1 12 Tf 72 700 Td (for) Tj -6 Tc ( ) Tj ( ) Tj (  ) Tj 0 Tc (the) Tj ET",
+                "for the",
+            ),
+            // Digits are word characters too.
+            (
+                "BT /F1 12 Tf 72 700 Td (900) Tj -6 Tc ( ) Tj 0 Tc (the) Tj ET",
+                "900 the",
+            ),
+        ] {
+            let items = extract_simple_items(content.as_bytes());
+            let texts: Vec<_> = items.iter().map(|i| i.text.as_str()).collect();
+            assert_eq!(texts, [expected], "{content}");
+        }
+    }
+
+    /// A full-width space run the next word is kerned back over leaves a
+    /// gap under the word-space thresholds, after a word or closing
+    /// punctuation alike: "(CFR) and" must not read "(CFR)and".
+    #[test]
+    fn space_run_overlapped_by_the_next_word_gives_the_word_space() {
+        for (content, expected) in [
+            (
+                "BT /F1 12 Tf 72 700 Td ((CFR)) Tj [( ) 500] TJ (and) Tj ET",
+                "(CFR) and",
+            ),
+            (
+                "BT /F1 12 Tf 72 700 Td (for) Tj [( ) 500] TJ (the) Tj ET",
+                "for the",
+            ),
+        ] {
+            let items = extract_simple_items(content.as_bytes());
+            let texts: Vec<_> = items.iter().map(|i| i.text.as_str()).collect();
+            assert_eq!(texts, [expected], "{content}");
+        }
+    }
+
+    /// A space run wide enough to be seen as a gap (0.6 em here) is left to
+    /// gap detection, so the items other stages see are unchanged.
+    #[test]
+    fn wide_whitespace_run_is_left_to_gap_detection() {
+        let items = extract_simple_items(b"BT /F1 12 Tf 72 700 Td (for) Tj ( ) Tj (the) Tj ET");
+        let texts: Vec<_> = items.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(texts, ["for", "the"]);
+        let line = crate::types::TextLine {
+            items,
+            y: 700.0,
+            page: 1,
+            adaptive_threshold: 0.1,
+        };
+        assert_eq!(line.text(), "for the");
+    }
+
+    #[test]
+    fn squeezed_space_run_away_from_its_neighbours_is_dropped() {
+        for content in [
+            // Repositioned 0.7 em past the item's end: layout, not a word space.
+            "BT /F1 12 Tf 72 700 Td (for) Tj 30 0 Td -6 Tc ( ) Tj 0 Tc (the) Tj ET",
+            // The following run is repositioned away from the run.
+            "BT /F1 12 Tf 72 700 Td (for) Tj -6 Tc ( ) Tj 0 Tc 30 0 Td (the) Tj ET",
+            // Next line.
+            "BT /F1 12 Tf 72 700 Td (for) Tj 0 -14 Td -6 Tc ( ) Tj 0 Tc (the) Tj ET",
+            // Rotated run: its x extent is not its advance.
+            "BT /F1 12 Tf 0 1 -1 0 72 700 Tm (for) Tj -6 Tc ( ) Tj 0 Tc (the) Tj ET",
+            // No item before the run.
+            "BT /F1 12 Tf 72 700 Td -6 Tc ( ) Tj 0 Tc (the) Tj ET",
+        ] {
+            let items = extract_simple_items(content.as_bytes());
+            assert!(
+                items.iter().all(|i| !i.text.contains("for ")),
+                "{content}: {items:?}"
+            );
+        }
+    }
+
+    /// Script fusion refuses a spaced body edge, sign and punctuation
+    /// junctions have their own joining rules, so those runs keep their
+    /// items as they were.
+    #[test]
+    fn squeezed_space_run_between_non_word_neighbours_is_dropped() {
+        for (content, expected) in [
+            (
+                "BT /F1 12 Tf 72 700 Td (R) Tj -6 Tc ( ) Tj 0 Tc /F1 8 Tf 4 Ts (2) Tj ET",
+                "R",
+            ),
+            (
+                "BT /F1 12 Tf 72 700 Td (3) Tj -6 Tc ( ) Tj 0 Tc (;200) Tj ET",
+                "3;200",
+            ),
+            (
+                "BT /F1 12 Tf 72 700 Td (-) Tj -6.9 Tc ( ) Tj 0 Tc (40%) Tj ET",
+                "-40%",
+            ),
+        ] {
+            let items = extract_simple_items(content.as_bytes());
+            assert!(
+                items.iter().any(|i| i.text.starts_with(expected)),
+                "{content}: {items:?}"
+            );
+            assert!(
+                items
+                    .iter()
+                    .all(|i| !i.text.contains(&format!("{} ", &expected[..1]))),
+                "{content}: {items:?}"
+            );
+        }
+    }
+
+    /// InDesign exports tab leaders as a span whose ActualText is U+0009
+    /// followed by one U+FFFD per dot. The replacement character is not a
+    /// transcription, so the painted dots are decoded instead.
+    #[test]
+    fn actual_text_with_replacement_characters_is_ignored() {
+        let items = extract_simple_items(
+            b"BT /F1 10 Tf 72 700 Td (Jane Roe) Tj /Span <</ActualText <FEFF0009FFFDFFFDFFFD>>> BDC ( . . . ) Tj EMC (Chief) Tj ET",
+        );
+        let text: Vec<_> = items.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(text.join("|"), "Jane Roe . . . Chief");
+        assert!(
+            items.iter().all(|i| !i.text.contains('\u{FFFD}')),
+            "{items:?}"
+        );
+    }
+
+    #[test]
+    fn actual_text_without_replacement_characters_still_replaces_the_glyphs() {
+        let items = extract_simple_items(
+            b"BT /F1 10 Tf 72 700 Td /Span <</ActualText <FEFF00480069>>> BDC (Hx) Tj EMC ET",
+        );
+        assert_eq!(items[0].text, "Hi");
+    }
+
+    /// Producers that paint a word out of order — its tail, then its head
+    /// from a `Tm` reset — lead the tail's `TJ` array with the pen travel
+    /// that puts it back after the head. That travel moves the pen from the
+    /// `Tm` origin; the sub-run's box starts at its first painted glyph.
+    #[test]
+    fn tj_positioning_ahead_of_the_first_glyph_moves_the_box_not_the_origin() {
+        // 6pt glyphs: -5400 at 10pt carries the pen 54pt from x=100 to 154,
+        // flush against "Intr" (130..154), so the merge pass rejoins the word.
+        let items = extract_simple_items(
+            b"BT /F1 10 Tf 1 0 0 1 130 700 Tm (Intr) Tj 1 0 0 1 100 700 Tm [-5400 (oduction)] TJ ET",
+        );
+        let texts: Vec<_> = items.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(texts, ["Introduction"], "{items:?}");
+        assert!((items[0].x - 130.0).abs() < 0.05, "{items:?}");
+        assert!((items[0].width - 72.0).abs() < 0.05, "{items:?}");
+
+        // Likewise for a kern between a column gap and the next glyph: "B"
+        // is painted 4pt past the 60pt gap, at 170.
+        let items =
+            extract_simple_items(b"BT /F1 10 Tf 1 0 0 1 100 700 Tm [(A) -6000 -400 (B)] TJ ET");
+        let boxes: Vec<_> = items
+            .iter()
+            .map(|i| (i.text.as_str(), i.x.round(), i.width.round()))
+            .collect();
+        assert_eq!(boxes, [("A", 100.0, 6.0), ("B", 170.0, 6.0)]);
+    }
+
+    /// The same travel ahead of a whitespace-only array puts the space run
+    /// where it is painted, so a squeezed word space still reaches the item
+    /// before it.
+    #[test]
+    fn squeezed_space_run_positioned_by_tj_travel_gives_the_word_space() {
+        // "for" ends at 93.6; from x=60, -2800 at 12pt carries the pen 33.6pt
+        // to it, and the 1.2pt space ends at 94.8 where "the" starts.
+        let items = extract_simple_items(
+            b"BT /F1 12 Tf 72 700 Td (for) Tj -6 Tc 1 0 0 1 60 700 Tm [-2800 ( )] TJ 0 Tc 1 0 0 1 94.8 700 Tm (the) Tj ET",
+        );
+        let texts: Vec<_> = items.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(texts, ["for the"], "{items:?}");
+    }
+
+    /// An ActualText span whose first array leads with positioning starts
+    /// where its first glyph is painted, like any other sub-run.
+    #[test]
+    fn actual_text_span_starts_at_its_first_painted_glyph() {
+        // -5400 at 10pt carries the pen 54pt from x=100 to 154 before the
+        // 48pt of glyphs the replacement text stands for.
+        let items = extract_simple_items(
+            b"BT /F1 10 Tf 1 0 0 1 100 700 Tm /Span <</ActualText (ODUCTION) >> BDC [-5400 (oduction)] TJ EMC ET",
+        );
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert_eq!(items[0].text, "ODUCTION");
+        assert!((items[0].x - 154.0).abs() < 0.05, "{items:?}");
+        assert!((items[0].width - 48.0).abs() < 0.05, "{items:?}");
+    }
+
+    /// Word spaces carried by character spacing: the producer raises `Tc`
+    /// for the two-glyph string that straddles the boundary and takes the
+    /// spacing back where the glyphs kern together — with a positive `TJ`
+    /// offset, or by positioning the next run that far before the pen. The
+    /// 0.3 em spacing (6pt glyphs at 10pt) then reads as the word space it
+    /// is, and the merge pass joins the words.
+    #[test]
+    fn character_spacing_word_gaps_taken_back_read_as_word_spaces() {
+        for (content, expected) in [
+            // `+300` at 10pt takes the 3pt spacing after "t" back.
+            (
+                "BT /F1 10 Tf 72 700 Td (sen) Tj 3 Tc 18 0 Td [(dt) 300 (oM)] TJ 0 Tc 30 0 Td (ars) Tj ET",
+                "send to Mars",
+            ),
+            // The next run's `Td` puts it 3pt before the pen.
+            (
+                "BT /F1 10 Tf 72 700 Td (sen) Tj 3 Tc 18 0 Td (dt) Tj 0 Tc 15 0 Td (o) Tj ET",
+                "send to",
+            ),
+            // Trailing positioning after the array's last string leaves the
+            // decision to the next run all the same.
+            (
+                "BT /F1 10 Tf 72 700 Td (sen) Tj 3 Tc 18 0 Td [(dt) 0 ()] TJ 0 Tc 15 0 Td (o) Tj ET",
+                "send to",
+            ),
+            // Likewise after the next-line show operator.
+            ("BT /F1 10 Tf 12 TL 72 712 Td 3 Tc (dt) ' 0 Tc 15 0 Td (o) Tj ET", "d to"),
+            // An empty show in between paints nothing and decides nothing.
+            (
+                "BT /F1 10 Tf 72 700 Td 3 Tc (dt) Tj () Tj 0 Tc 15 0 Td (o) Tj ET",
+                "d to",
+            ),
+            // Punctuation before the gap keeps its glyph and takes the space.
+            ("BT /F1 10 Tf 72 700 Td 3 Tc (,b) Tj 0 Tc 15 0 Td (ut) Tj ET", ", but"),
+            // A one-letter word between two boundaries.
+            (
+                "BT /F1 10 Tf 72 700 Td (i) Tj 3 Tc 6 0 Td (sad) Tj 0 Tc 24 0 Td (ay) Tj ET",
+                "is a day",
+            ),
+        ] {
+            let items = extract_simple_items(content.as_bytes());
+            let texts: Vec<_> = items.iter().map(|i| i.text.as_str()).collect();
+            assert_eq!(texts, [expected], "{content}: {items:?}");
+        }
+        // The item keeps its box: "sen" at 72 through "ars" ending at 138.
+        let items = extract_simple_items(
+            b"BT /F1 10 Tf 72 700 Td (sen) Tj 3 Tc 18 0 Td [(dt) 300 (oM)] TJ 0 Tc 30 0 Td (ars) Tj ET",
+        );
+        assert!((items[0].x - 72.0).abs() < 0.05, "{items:?}");
+        assert!((items[0].width - 66.0).abs() < 0.05, "{items:?}");
+    }
+
+    /// Wide spacing that is not taken back is tracking — a kerned pair
+    /// positioned at its own pen, a small kern in the array, a heading's
+    /// letters — and keeps the string whole, as does spacing under the
+    /// threshold, a junction before joining punctuation, or a candidate
+    /// nothing follows.
+    #[test]
+    fn tracked_or_narrow_character_spacing_keeps_the_string_whole() {
+        for (content, expected) in [
+            (
+                "BT /F1 10 Tf 72 700 Td 3 Tc (dt) Tj 18 0 Td (o) Tj ET",
+                "dto",
+            ),
+            ("BT /F1 10 Tf 72 700 Td 3 Tc [(dt) 50 (oM)] TJ ET", "dtoM"),
+            // A kern two thirds of the spacing is not a take-back.
+            ("BT /F1 10 Tf 72 700 Td 3 Tc [(dt) 200 (oM)] TJ ET", "dtoM"),
+            // Next run at the pen: nothing taken back, whatever its spacing.
+            (
+                "BT /F1 10 Tf 72 700 Td (wit) Tj 3 Tc 18 0 Td (ha) Tj 0 Tc 18 0 Td (spring) Tj ET",
+                "withaspring",
+            ),
+            (
+                "BT /F1 10 Tf 72 700 Td 3 Tc (HEADING) Tj 0 Tc 60 0 Td (x) Tj ET",
+                "HEADINGx",
+            ),
+            // 0.2 em at 10pt: under 0.4 of the font's 0.6 em space width.
+            (
+                "BT /F1 10 Tf 72 700 Td 2 Tc (dt) Tj 0 Tc 14 0 Td (o) Tj ET",
+                "dto",
+            ),
+            (
+                "BT /F1 10 Tf 72 700 Td 3 Tc (t,) Tj 0 Tc 15 0 Td (x) Tj ET",
+                "t,x",
+            ),
+            ("BT /F1 10 Tf 72 700 Td 3 Tc (dt) Tj ET", "dt"),
+            // A later text object's geometry is unrelated.
+            (
+                "BT /F1 10 Tf 72 700 Td 3 Tc (dt) Tj ET BT /F1 10 Tf 0 Tc 87 700 Td (o) Tj ET",
+                "dto",
+            ),
+        ] {
+            let items = extract_simple_items(content.as_bytes());
+            let texts: Vec<_> = items.iter().map(|i| i.text.as_str()).collect();
+            assert_eq!(texts, [expected], "{content}: {items:?}");
+        }
+    }
+
+    /// Tracked display text set as a glyph-per-string `TJ` array is judged
+    /// over its own tracking: letter gaps, kerning included, stay inside
+    /// the word and a gap wider by a word space ends the word. The test
+    /// font's space is 0.6 em, so its word-gap threshold is 240 thousandths.
+    #[test]
+    fn tracked_tj_titles_stay_whole_words() {
+        for (content, expected) in [
+            (
+                "BT /F1 24 Tf 72 700 Td [(V) -250 (A) -250 (L) -250 (L) -250 (E) -250 (Y)] TJ ET",
+                "VALLEY",
+            ),
+            (
+                "BT /F1 24 Tf 72 700 Td [(V) -216 (A) -333 (L) -166 (L) -250 (E) -290 (Y)] TJ ET",
+                "VALLEY",
+            ),
+            (
+                "BT /F1 24 Tf 72 700 Td [(V) -216 (A) -333 (L) -166 (L) -250 (E) -290 (Y) -560 (R) -240 (O) -260 (A) -250 (D)] TJ ET",
+                "VALLEY ROAD",
+            ),
+            (
+                "BT /F1 24 Tf 72 700 Td [(V) -125 (a) -135 (l) -120 (l) -125 (e) -130 (y)] TJ ET",
+                "Valley",
+            ),
+            // A negative `Tf` size reads the offsets the same way.
+            (
+                "BT /F1 -24 Tf -1 0 0 -1 72 700 Tm [(V) -250 (A) -250 (L) -250 (L) -250 (E) -250 (Y)] TJ ET",
+                "VALLEY",
+            ),
+        ] {
+            let items = extract_simple_items(content.as_bytes());
+            let texts: Vec<_> = items.iter().map(|i| i.text.as_str()).collect();
+            assert_eq!(texts.join(" "), expected, "{content}: {items:?}");
+        }
+    }
+
+    /// Each word of a tracked run keeps the box its glyphs span: the
+    /// letters of "VALLEY" advance 0.6 em each plus 0.25 em of tracking at
+    /// 24 pt, and "ROAD" starts a 0.56 em word gap after the last letter.
+    #[test]
+    fn tracked_tj_words_keep_their_glyph_boxes() {
+        let items = extract_simple_items(
+            b"BT /F1 24 Tf 72 700 Td [(V) -250 (A) -250 (L) -250 (L) -250 (E) -250 (Y) -560 (R) -250 (O) -250 (A) -250 (D)] TJ ET",
+        );
+        let valley = find_item(&items, "VALLEY");
+        assert_close(valley.x, 72.0, "x");
+        assert_close(valley.width, 6.0 * 14.4 + 5.0 * 6.0, "width");
+        let road = find_item(&items, "ROAD");
+        assert_close(road.x, 72.0 + valley.width + 0.56 * 24.0, "x");
+        assert_close(road.width, 4.0 * 14.4 + 3.0 * 6.0, "width");
+        assert!(valley.advance_known && road.advance_known);
+    }
+
+    /// A rotated tracked run — a chart's axis title — keeps its words in
+    /// one item with a space at the word gap: rotated items are not merged
+    /// again, and one run per line is what the line assembly expects.
+    #[test]
+    fn rotated_tracked_tj_run_stays_one_item_with_its_spaces() {
+        let items = upright_page_with(
+            "BT /F1 10 Tf 0 1 -1 0 40 100 Tm [(V) -250 (A) -250 (L) -250 (L) -250 (E) -250 (Y) -560 (R) -250 (O) -250 (A) -250 (D)] TJ ET",
+        );
+        let title = find_item(&items, "VALLEY ROAD");
+        assert_close(title.rotation, 90.0, "rotation");
+        assert_close(title.x, 30.0, "x");
+        assert_close(title.width, 10.0, "width");
+        // Ten 0.6 em glyphs, nine gaps: 8 × 0.25 em of tracking and the
+        // 0.56 em word gap.
+        assert_close(title.height, 60.0 + 8.0 * 2.5 + 5.6, "height");
+    }
+
+    /// Offsets that are not tracking are read as before: words positioned
+    /// by offsets, kerning between single glyphs with a word gap among
+    /// them, and lowercase one-letter words half a space width apart or
+    /// more.
+    #[test]
+    fn tj_offsets_that_are_not_tracking_read_as_before() {
+        for (content, expected) in [
+            (
+                "BT /F1 12 Tf 72 700 Td [(The) -258 (quick) -300 (brown) -280 (f) -20 (ox)] TJ ET",
+                "The quick brown fox",
+            ),
+            (
+                "BT /F1 12 Tf 72 700 Td [(T) 20 (h) -5 (e) -278 (q) 10 (u) -3 (i) -8 (c) (k)] TJ ET",
+                "The quick",
+            ),
+            (
+                "BT /F1 12 Tf 72 700 Td [(a) -600 (b) -600 (c) -600 (d)] TJ ET",
+                "a b c d",
+            ),
+            (
+                "BT /F1 12 Tf 72 700 Td [(a) -300 (b) -300 (c) -300 (d)] TJ ET",
+                "a b c d",
+            ),
+            // Math spacing between single glyphs, whatever their case.
+            (
+                "BT /F1 12 Tf 72 700 Td [(a) -278 (<) -278 (b)] TJ ET",
+                "a < b",
+            ),
+            (
+                "BT /F1 12 Tf 72 700 Td [(E) -278 (\\() -278 (N)] TJ ET",
+                "E ( N",
+            ),
+        ] {
+            let items = extract_simple_items(content.as_bytes());
+            let texts: Vec<_> = items.iter().map(|i| i.text.as_str()).collect();
+            assert_eq!(texts, [expected], "{content}: {items:?}");
+        }
+    }
+
+    /// Han text never spaces between glyphs, however wide the tracking.
+    #[test]
+    fn character_spacing_never_splits_han_glyphs() {
+        const HAN_CMAP: &[u8] = br#"/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+/CMapName /Test-UCS def
+/CMapType 2 def
+1 begincodespacerange
+<00> <FF>
+endcodespacerange
+2 beginbfchar
+<41> <4E2D>
+<42> <6587>
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end"#;
+        let items = extract_items_with_cmap(
+            b"BT /F1 10 Tf 72 700 Td 3 Tc <4142> Tj 0 Tc 10 0 Td <41> Tj ET",
+            HAN_CMAP,
+            false,
+        );
+        assert_eq!(items[0].text, "\u{4E2D}\u{6587}", "{items:?}");
+        assert!(items.iter().all(|i| !i.text.contains(' ')), "{items:?}");
+    }
+
+    /// A page whose `F1` is the zero-advance-sign font of
+    /// [`add_zero_advance_sign_font`].
+    fn extract_items_with_zero_advance_signs(content: &[u8]) -> Vec<TextItem> {
+        use crate::tounicode::FontCMaps;
+        use lopdf::{dictionary, Object, Stream};
+
+        let mut doc = lopdf::Document::new();
+        let font_id = add_zero_advance_sign_font(&mut doc);
+        let content_id = doc.add_object(Object::Stream(Stream::new(
+            dictionary! {},
+            content.to_vec(),
+        )));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Contents" => Object::Reference(content_id),
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => Object::Reference(font_id) },
+            },
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages_id = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Count" => Object::Integer(1),
+            "Kids" => vec![Object::Reference(page_id)],
+        });
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+
+        let font_cmaps = FontCMaps::from_doc(&doc);
+        let ((items, _, _), _, _, _) = extract_page_text_items(
+            &doc,
+            page_id,
+            1,
+            &font_cmaps,
+            false,
+            &mut FontStyleCache::new(),
+            &mut FormWalkBudget::new(),
+        )
+        .unwrap();
+        items
+    }
+
+    #[test]
+    fn tj_returns_from_signs_placed_behind_the_pen_open_no_word_gap() {
+        // Each zero-advance sign is placed 0.223 em back over the glyph
+        // before it and the pen returned 0.221 em before the next glyph:
+        // wider than a word gap as an offset, the return ends short of
+        // where the pen had been, and the glyphs touch on the page.
+        let items = extract_items_with_zero_advance_signs(
+            b"BT /F1 14 Tf 20 700 Td [<0001> 223 <0002> -221 <0003> <0004> 246 <0005> -221 <0006>] TJ ET",
+        );
+        let texts: Vec<&str> = items.iter().map(|item| item.text.as_str()).collect();
+        assert_eq!(texts, [SIGNED_WORD]);
+        // The box ends where the pen does: the last sign has no advance.
+        assert!(
+            (items[0].x - 20.0).abs() < 0.01 && (items[0].width - 29.4).abs() < 0.01,
+            "{:?}",
+            items[0]
+        );
+    }
+
+    #[test]
+    fn tj_returns_from_signs_under_character_spacing_open_no_word_gap() {
+        // Under `0.5 Tc` a sign moves the pen by the spacing as a letter
+        // would, and each return ends a hair past the mark: a sign by its
+        // glyph all the same, and the travel past the mark is no word gap.
+        let items = extract_items_with_zero_advance_signs(
+            b"BT /F1 14 Tf 0.5 Tc 20 700 Td [<0001> 223 <0002> -221 <0003> <0004> 246 <0005> -221 <0006>] TJ ET",
+        );
+        let texts: Vec<&str> = items.iter().map(|item| item.text.as_str()).collect();
+        assert_eq!(texts, [SIGNED_WORD]);
+    }
+
+    #[test]
+    fn tj_hidden_text_behind_the_pen_leaves_the_return_a_word_gap() {
+        // Twenty zero-advance glyphs shown 0.3 em behind the pen are hidden
+        // text, not a sign: the return after them reads as written, a
+        // word gap, where the same return after one sign is none.
+        let hidden = "0002".repeat(20);
+        let items = extract_items_with_zero_advance_signs(
+            format!("BT /F1 14 Tf 20 700 Td [<0003> 300 <{hidden}> -300 <0004>] TJ ET").as_bytes(),
+        );
+        let texts: Vec<&str> = items.iter().map(|item| item.text.as_str()).collect();
+        let expected = format!("\u{179C}{} \u{178F}\u{17D2}", "\u{1789}".repeat(20));
+        assert_eq!(texts, [expected.as_str()]);
+        let items = extract_items_with_zero_advance_signs(
+            b"BT /F1 14 Tf 20 700 Td [<0003> 300 <0002> -300 <0004>] TJ ET",
+        );
+        let texts: Vec<&str> = items.iter().map(|item| item.text.as_str()).collect();
+        assert_eq!(texts, ["\u{179C}\u{1789}\u{178F}\u{17D2}"]);
+    }
+
+    #[test]
+    fn tj_travel_beyond_the_pens_mark_is_still_a_word_gap() {
+        // A forward offset from the pen's farthest point is a word gap as
+        // ever, and so is the part of a return that carries past that
+        // point: 0.223 em back, 0.621 em on. Wide enough, that part ends
+        // the sub-run as a column gap would.
+        let items = extract_items_with_zero_advance_signs(
+            b"BT /F1 14 Tf 20 700 Td [<0002> -400 <0003>] TJ ET",
+        );
+        let texts: Vec<&str> = items.iter().map(|item| item.text.as_str()).collect();
+        assert_eq!(texts, ["\u{1789} \u{179C}"]);
+        let items = extract_items_with_zero_advance_signs(
+            b"BT /F1 14 Tf 20 700 Td [<0001> 223 <0002> -621 <0003>] TJ ET",
+        );
+        let texts: Vec<&str> = items.iter().map(|item| item.text.as_str()).collect();
+        assert_eq!(texts, ["\u{1789}\u{17D2}\u{1789} \u{179C}"]);
+        let items = extract_items_with_zero_advance_signs(
+            b"BT /F1 14 Tf 20 700 Td [<0001> 223 <0002> -1021 <0003>] TJ ET",
+        );
+        let texts: Vec<&str> = items.iter().map(|item| item.text.as_str()).collect();
+        assert_eq!(texts, ["\u{1789}\u{17D2}\u{1789}", "\u{179C}"]);
+        assert!((items[1].x - 44.584).abs() < 0.01, "{:?}", items[1]);
+    }
+
+    #[test]
+    fn signs_shown_from_their_own_tm_open_no_word_gap() {
+        // The same word one `Tm` and `Tj` per glyph, each sign 0.22 em
+        // behind the pen: the glyph after a sign is measured from where
+        // the glyph under the sign left the pen, not from the sign.
+        let content: String = [20.0, 30.28, 33.41, 38.23, 46.33, 49.78]
+            .iter()
+            .enumerate()
+            .map(|(index, x)| {
+                format!(
+                    "BT /F1 14 Tf 1 0 0 1 {x} 700 Tm <{:04X}> Tj ET\n",
+                    index + 1
+                )
+            })
+            .collect();
+        let items = extract_items_with_zero_advance_signs(content.as_bytes());
+        let texts: Vec<&str> = items.iter().map(|item| item.text.as_str()).collect();
+        assert_eq!(texts, [SIGNED_WORD]);
     }
 }

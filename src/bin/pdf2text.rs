@@ -1,11 +1,13 @@
-//! pdf2text: searchable text of PDFs for full-text (BM25) indexing.
+//! pdf2text: searchable text of PDFs for full-text (BM25) indexing, or their
+//! Markdown.
 //!
 //!   pdf2text [OPTIONS] <FILE>...
 //!
 //! Text: each file's pages separated by a form feed. JSONL: one object per page,
-//! {"file","page","width","height","text"[,"words"]}. With -o DIR, one output
-//! file per input (<stem>.txt or <stem>.jsonl); otherwise everything goes to
-//! stdout in input order. Files are read in parallel, and so are a file's pages.
+//! {"file","page","width","height","text"[,"words"]}. Markdown (--format md):
+//! the document with its headings and tables. With -o DIR, one output file per
+//! input (<stem>.txt, .jsonl or .md); otherwise everything goes to stdout in
+//! input order. Files are read in parallel, and so are a file's pages.
 
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -13,13 +15,25 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use farser::search::{search_text_file, OcrModel, PageText, SearchOptions};
+use farser::{parse_file, ParseOptions, PdfError};
 use rayon::prelude::*;
 
-const USAGE: &str = "usage: pdf2text [--format text|jsonl] [--boxes] [--pages 1,3-5] [--password PW] [--no-ocr] [--ocr-dpi N] [--ocr-model small|tiny] [-o DIR] <FILE>...";
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+const USAGE: &str = "usage: pdf2text [--format text|jsonl|md] [--boxes] [--pages 1,3-5] [--password PW] [--no-ocr] [--ocr-dpi N] [--ocr-model small|tiny] [-o DIR] <FILE>...";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Format {
+    Text,
+    Jsonl,
+    Markdown,
+}
 
 struct Args {
     files: Vec<PathBuf>,
-    jsonl: bool,
+    format: Format,
     boxes: bool,
     pages: Option<Vec<u32>>,
     password: Option<String>,
@@ -58,7 +72,7 @@ fn parse_pages(spec: &str) -> Result<Vec<u32>, String> {
 fn parse_args() -> Result<Args, String> {
     let mut a = Args {
         files: Vec::new(),
-        jsonl: false,
+        format: Format::Text,
         boxes: false,
         pages: None,
         password: None,
@@ -72,8 +86,9 @@ fn parse_args() -> Result<Args, String> {
         let mut value = |name: &str| it.next().ok_or(format!("{name} needs a value"));
         match arg.as_str() {
             "--format" => match value("--format")?.as_str() {
-                "text" => a.jsonl = false,
-                "jsonl" => a.jsonl = true,
+                "text" => a.format = Format::Text,
+                "jsonl" => a.format = Format::Jsonl,
+                "md" => a.format = Format::Markdown,
                 f => return Err(format!("unknown format {f:?}")),
             },
             "--boxes" => a.boxes = true,
@@ -93,8 +108,12 @@ fn parse_args() -> Result<Args, String> {
     if a.files.is_empty() {
         return Err("no input files".into());
     }
+    if a.format == Format::Markdown && (a.boxes || a.pages.is_some()) {
+        // Headings are told apart over the whole document.
+        return Err("--format md takes whole documents, without --boxes or --pages".into());
+    }
     if a.boxes {
-        a.jsonl = true;
+        a.format = Format::Jsonl;
     }
     Ok(a)
 }
@@ -160,6 +179,35 @@ fn render(file: &Path, pages: &[PageText], jsonl: bool) -> String {
     out
 }
 
+/// The document's Markdown. Says on stderr which pages are left unread.
+fn markdown(file: &Path, args: &Args) -> Result<String, PdfError> {
+    let mut options = ParseOptions {
+        ocr: !args.no_ocr && cfg!(feature = "ocr"),
+        ..ParseOptions::default()
+    };
+    if let Some(dpi) = args.ocr_dpi {
+        options.ocr_dpi = dpi;
+    }
+    if let Some(model) = args.ocr_model {
+        options.ocr_model = model;
+    }
+    let doc = parse_file(file, args.password.as_deref(), &options)?;
+    let unread: Vec<String> = doc
+        .pages
+        .iter()
+        .filter(|page| page.needs_ocr)
+        .map(|page| page.page.to_string())
+        .collect();
+    if !unread.is_empty() {
+        eprintln!(
+            "pdf2text: {}: pages that need OCR: {}",
+            file.display(),
+            unread.join(", ")
+        );
+    }
+    Ok(doc.markdown())
+}
+
 fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(a) => a,
@@ -191,16 +239,24 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
-    let ext = if args.jsonl { "jsonl" } else { "txt" };
+    let ext = match args.format {
+        Format::Text => "txt",
+        Format::Jsonl => "jsonl",
+        Format::Markdown => "md",
+    };
     let mut failed = false;
     // Chunks bound the texts held at once when writing to stdout in order.
     for chunk in args.files.chunks(64) {
         let results: Vec<Result<String, String>> = chunk
             .par_iter()
             .map(|file| {
-                let pages = search_text_file(file, args.password.as_deref(), &options)
-                    .map_err(|e| format!("{}: {e}", file.display()))?;
-                let text = render(file, &pages, args.jsonl);
+                let text = if args.format == Format::Markdown {
+                    markdown(file, &args)
+                } else {
+                    search_text_file(file, args.password.as_deref(), &options)
+                        .map(|pages| render(file, &pages, args.format == Format::Jsonl))
+                }
+                .map_err(|e| format!("{}: {e}", file.display()))?;
                 match &args.out_dir {
                     Some(dir) => {
                         let stem = file.file_stem().unwrap_or_default();

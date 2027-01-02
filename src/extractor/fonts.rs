@@ -2,6 +2,7 @@
 
 use super::get_number;
 use super::type1::BuiltinEncoding;
+use crate::fast::HashMap;
 use crate::glyph_names::glyph_name_to_string;
 use crate::tounicode::{CidDecodeStats, CodeMapping, FontCMaps};
 use crate::types::{
@@ -10,7 +11,6 @@ use crate::types::{
 };
 use log::debug;
 use lopdf::{Document, Encoding, Object, ObjectId};
-use std::collections::HashMap;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub(crate) enum CMapChoice {
@@ -152,7 +152,7 @@ pub(crate) fn build_font_widths(
     fonts: &std::collections::BTreeMap<Vec<u8>, &lopdf::Dictionary>,
     font_cache: &mut FontStyleCache,
 ) -> PageFontWidths {
-    let mut widths = PageFontWidths::new();
+    let mut widths = PageFontWidths::default();
 
     for (font_name, font_dict) in fonts {
         let resource_name = String::from_utf8_lossy(font_name).to_string();
@@ -226,7 +226,7 @@ pub(crate) fn build_type3_scales(
     doc: &Document,
     fonts: &std::collections::BTreeMap<Vec<u8>, &lopdf::Dictionary>,
 ) -> HashMap<String, f32> {
-    let mut scales = HashMap::new();
+    let mut scales = HashMap::default();
     for (font_name, font_dict) in fonts {
         let is_type3 = font_dict
             .get(b"Subtype")
@@ -307,8 +307,8 @@ pub(crate) fn build_type3_scales(
 pub(crate) fn build_type3_y_flips(
     doc: &Document,
     fonts: &std::collections::BTreeMap<Vec<u8>, &lopdf::Dictionary>,
-) -> std::collections::HashSet<String> {
-    let mut flipped = std::collections::HashSet::new();
+) -> crate::fast::HashSet<String> {
+    let mut flipped = crate::fast::HashSet::default();
     for (font_name, font_dict) in fonts {
         let is_type3 = font_dict
             .get(b"Subtype")
@@ -445,7 +445,7 @@ fn base14_fallback_widths(
         named_codes.retain(|code| !result.own_characters.contains(code));
     }
 
-    let mut widths = HashMap::new();
+    let mut widths = HashMap::default();
     for code in 0u16..=255 {
         // A ligature named by its components is as wide as its letters —
         // where a Differences character does not take the code first, as
@@ -540,7 +540,7 @@ pub(crate) fn parse_simple_font_widths(
     let widths_obj = font_dict.get(b"Widths").ok()?;
     let widths_array = resolve_array(doc, widths_obj)?;
 
-    let mut widths = HashMap::new();
+    let mut widths = HashMap::default();
     let mut space_width: u16 = 0;
 
     for (i, w_obj) in widths_array.iter().enumerate() {
@@ -640,7 +640,7 @@ pub(crate) fn parse_type0_widths(
         })
         .unwrap_or(1000);
 
-    let mut widths = HashMap::new();
+    let mut widths = HashMap::default();
 
     // Parse W array if present
     if let Ok(w_obj) = cid_font_dict.get(b"W") {
@@ -905,18 +905,18 @@ pub(crate) fn build_font_encodings(
     cmaps: &FontCMaps,
     font_cache: &mut FontStyleCache,
 ) -> (PageFontEncodings, bool) {
-    let mut encodings = PageFontEncodings::new();
+    let mut encodings = PageFontEncodings::default();
     let mut has_gid_fonts = false;
 
     for (font_name, font_dict) in fonts {
         let resource_name = String::from_utf8_lossy(font_name).to_string();
 
-        let mut differences = FontEncodingMap::new();
-        let mut identity_overrides = HashMap::new();
+        let mut differences = FontEncodingMap::default();
+        let mut identity_overrides = HashMap::default();
         let mut base: Option<BaseEncoding> = None;
-        let mut named_codes = std::collections::HashSet::new();
+        let mut named_codes = crate::fast::HashSet::default();
         let mut own_characters: Vec<u8> = Vec::new();
-        let mut sequences: HashMap<u8, String> = HashMap::new();
+        let mut sequences: HashMap<u8, String> = HashMap::default();
         // A Type3 font's Differences name its glyph procedures: a numbered
         // name there (`g10`) labels a procedure and indexes nothing, so the
         // glyph-index reading below is for fonts with a glyph table only.
@@ -933,7 +933,7 @@ pub(crate) fn build_font_encodings(
             // say nothing by themselves; the embedded font program says
             // what those glyphs are.
             let by_index = if type3 {
-                HashMap::new()
+                HashMap::default()
             } else {
                 glyph_index_chars(doc, font_dict, &result.gid_names, font_cache)
             };
@@ -1081,7 +1081,7 @@ fn apply_program_encoding(
     base: &mut Option<BaseEncoding>,
     differences: &mut FontEncodingMap,
     sequences: &mut HashMap<u8, String>,
-    named_codes: &mut std::collections::HashSet<u8>,
+    named_codes: &mut crate::fast::HashSet<u8>,
 ) {
     if base.is_some() || reads_nothing_it_names(named_codes, differences, sequences) {
         return;
@@ -1100,7 +1100,7 @@ fn apply_program_encoding(
 fn keeps_encoding(
     differences: &FontEncodingMap,
     sequences: &HashMap<u8, String>,
-    blank_codes: &std::collections::HashSet<u8>,
+    blank_codes: &crate::fast::HashSet<u8>,
     base: Option<BaseEncoding>,
     named: Option<BaseEncoding>,
 ) -> bool {
@@ -1115,7 +1115,7 @@ fn keeps_encoding(
 /// most one in four, out of at least eight): names that are labels, a few of
 /// which read as glyph names by accident.
 fn labels_read_by_chance(
-    named_codes: &std::collections::HashSet<u8>,
+    named_codes: &crate::fast::HashSet<u8>,
     differences: &FontEncodingMap,
     sequences: &HashMap<u8, String>,
 ) -> bool {
@@ -1128,7 +1128,7 @@ fn labels_read_by_chance(
 /// the single-byte characters they are, and its program's encoding does not
 /// give it one either.
 fn reads_nothing_it_names(
-    named_codes: &std::collections::HashSet<u8>,
+    named_codes: &crate::fast::HashSet<u8>,
     differences: &FontEncodingMap,
     sequences: &HashMap<u8, String>,
 ) -> bool {
@@ -1163,7 +1163,7 @@ fn reads_nothing_it_names(
 fn type1_builtin_encoding(
     doc: &Document,
     font_dict: &lopdf::Dictionary,
-    named_codes: &std::collections::HashSet<u8>,
+    named_codes: &crate::fast::HashSet<u8>,
     font_cache: &mut FontStyleCache,
 ) -> ProgramEncoding {
     let Some(ff_ref) = type1_program_under_no_named_base(doc, font_dict) else {
@@ -1201,8 +1201,7 @@ fn type1_builtin_encoding(
                     reads.then_some((*code, text))
                 })
                 .collect();
-            let assigned: std::collections::HashSet<u8> =
-                names.iter().map(|(code, _)| *code).collect();
+            let assigned: crate::fast::HashSet<u8> = names.iter().map(|(code, _)| *code).collect();
             // Code 32 is the word space: PDF gives it the word spacing
             // whatever glyph the font draws there, so a producer that shows
             // it where the program has no glyph still means a space.
@@ -1302,7 +1301,7 @@ fn glyph_index_chars(
     font_cache: &mut FontStyleCache,
 ) -> HashMap<u8, String> {
     if names.is_empty() {
-        return HashMap::new();
+        return HashMap::default();
     }
     let font_file = || -> Option<ObjectId> {
         let descriptor = resolve_dict(doc, font_dict.get(b"FontDescriptor").ok()?)?;
@@ -1311,7 +1310,7 @@ fn glyph_index_chars(
             .find_map(|key| descriptor.get(key).ok()?.as_reference().ok())
     };
     let Some(ff_ref) = font_file() else {
-        return HashMap::new();
+        return HashMap::default();
     };
     let cached = font_cache
         .numbered_glyphs_by_font_file
@@ -1391,14 +1390,14 @@ fn resolve_numbered_glyph_names(data: &[u8], names: &[&str]) -> HashMap<String, 
     if programs.is_empty() {
         if let Some(cff) = ttf_parser::cff::Table::parse(data) {
             programs.push(Program {
-                cmap_chars: HashMap::new(),
+                cmap_chars: HashMap::default(),
                 face: None,
                 bare_cff: Some(cff),
             });
         }
     }
     let Some(first) = programs.first() else {
-        return HashMap::new();
+        return HashMap::default();
     };
     let resolve = |name: &str| -> Option<String> {
         // A glyph the program names that way is the glyph meant, whatever
@@ -1535,7 +1534,7 @@ fn blank_glyph_codes(
     doc: &Document,
     font_dict: &lopdf::Dictionary,
     font_cache: &mut FontStyleCache,
-) -> std::collections::HashSet<u8> {
+) -> crate::fast::HashSet<u8> {
     use ttf_parser::PlatformId;
 
     let font_file = || -> Option<ObjectId> {
@@ -1558,7 +1557,7 @@ fn blank_glyph_codes(
     if let Some(cached) = font_cache.blank_codes_by_font_file.get(&ff_ref) {
         return cached.clone();
     }
-    let compute = || -> Option<std::collections::HashSet<u8>> {
+    let compute = || -> Option<crate::fast::HashSet<u8>> {
         let data = font_file_data(doc, ff_ref)?;
         let face = ttf_parser::Face::parse(&data, 0).ok()?;
         let cmap = face.tables().cmap?;
@@ -1586,7 +1585,7 @@ fn blank_glyph_codes(
             }
             None
         };
-        let mut blank = std::collections::HashSet::new();
+        let mut blank = crate::fast::HashSet::default();
         let mut outlined = 0usize;
         let mut mapped = 0usize;
         // Control codes never carry a word space; Word's subsets start at
@@ -1709,10 +1708,10 @@ fn stale_identity_cmap_overrides(
             entry
                 .primary
                 .lookup(u16::from(code))
-                .filter(|text| !text.is_empty() && !text.contains('\u{FFFD}'))
+                .filter(|text| !text.is_empty() && !crate::text_quality::has_undecoded(text))
         };
         let mapped_codes: Vec<u8> = (0..=255u8).filter(|&code| mapped(code).is_some()).collect();
-        let elsewhere: std::collections::HashSet<String> = mapped_codes
+        let elsewhere: crate::fast::HashSet<String> = mapped_codes
             .iter()
             .filter_map(|&code| mapped(code))
             .collect();
@@ -1720,7 +1719,7 @@ fn stale_identity_cmap_overrides(
         // occupant, and what each of those reads as by its name where the
         // name says otherwise.
         let mut described = 0usize;
-        let mut repairs: HashMap<u8, String> = HashMap::new();
+        let mut repairs: HashMap<u8, String> = HashMap::default();
         for &code in &encoding.named_codes {
             if !code.is_ascii_graphic() {
                 continue;
@@ -1770,7 +1769,7 @@ fn stale_identity_cmap_overrides(
                         (Some(ch), None) if !ch.is_ascii() && ch.is_alphabetic()
                     ) && elsewhere.contains(text.as_str())
                 })
-                .collect::<std::collections::HashSet<&String>>()
+                .collect::<crate::fast::HashSet<&String>>()
                 .len()
         };
         let code_bound = |key: &[u8]| -> Option<u16> {
@@ -1849,7 +1848,7 @@ fn tounicode_maps_codes(font_dict: &lopdf::Dictionary, cmaps: &FontCMaps, codes:
         entry
             .primary
             .lookup(code as u16)
-            .is_some_and(|s| !s.is_empty() && !s.contains('\u{FFFD}'))
+            .is_some_and(|s| !s.is_empty() && !crate::text_quality::has_undecoded(&s))
     })
 }
 
@@ -1906,7 +1905,7 @@ pub(crate) struct EncodingResult {
     /// The name each of `gid_codes` carries.
     pub gid_names: Vec<(u8, String)>,
     /// Every code the `/Differences` array names, mapped or not.
-    pub named_codes: std::collections::HashSet<u8>,
+    pub named_codes: crate::fast::HashSet<u8>,
     /// Codes named by the ASCII character they are (`/1` at 0x31), a name
     /// the glyph list does not know, as Ghostscript names a bitmap font's
     /// glyphs. Where the font keeps an encoding they read as a code its
@@ -1974,16 +1973,16 @@ pub(crate) fn parse_encoding_dictionary(
         return None;
     }
 
-    let mut encoding_map = FontEncodingMap::new();
-    let mut glyph_names = HashMap::new();
-    let mut unread_names = HashMap::new();
+    let mut encoding_map = FontEncodingMap::default();
+    let mut glyph_names = HashMap::default();
+    let mut unread_names = HashMap::default();
     let mut current_code: u8 = 0;
     let mut ligature_count = 0u32;
     let mut gid_codes: Vec<u8> = Vec::new();
     let mut gid_names: Vec<(u8, String)> = Vec::new();
-    let mut named_codes = std::collections::HashSet::new();
+    let mut named_codes = crate::fast::HashSet::default();
     let mut own_characters: Vec<u8> = Vec::new();
-    let mut sequences: HashMap<u8, String> = HashMap::new();
+    let mut sequences: HashMap<u8, String> = HashMap::default();
 
     for item in diff_array {
         match item {
@@ -2184,7 +2183,7 @@ pub(crate) struct FontStyleCache {
     by_font_file: HashMap<ObjectId, FontStyle>,
     /// Blank-glyph codes per embedded font program (see `blank_glyph_codes`),
     /// so a font shared across pages is scanned once.
-    blank_codes_by_font_file: HashMap<ObjectId, std::collections::HashSet<u8>>,
+    blank_codes_by_font_file: HashMap<ObjectId, crate::fast::HashSet<u8>>,
     /// The character each numbered `/Differences` name resolves to per
     /// embedded font program (see `glyph_index_chars`), `None` when the
     /// program does not identify it, so a font shared across pages is
@@ -2200,6 +2199,11 @@ pub(crate) struct FontStyleCache {
 }
 
 impl FontStyleCache {
+    #[cfg(test)]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
     /// A cache for text-only extraction: see `descriptor_style_only`.
     pub(crate) fn lean(lean: bool) -> Self {
         Self {
@@ -2247,6 +2251,12 @@ pub(crate) struct FontStyle {
 }
 
 impl FontStyle {
+    /// `(italic, bold)`.
+    #[cfg(test)]
+    pub(crate) fn flags(self) -> (bool, bool) {
+        (self.italic, self.bold)
+    }
+
     /// The style with what the font's name says folded in: a bold word or
     /// style abbreviation makes it bold, and is reported as the source
     /// ahead of the flags; an italic word makes it italic. `name` is the
@@ -2573,8 +2583,8 @@ pub(crate) fn extract_text_from_operand(
     current_font: &str,
     base_font_name: Option<&str>,
     font_cmaps: &FontCMaps,
-    font_tounicode_refs: &std::collections::HashMap<String, u32>,
-    inline_cmaps: &std::collections::HashMap<String, crate::tounicode::CMapEntry>,
+    font_tounicode_refs: &crate::fast::HashMap<String, u32>,
+    inline_cmaps: &crate::fast::HashMap<String, crate::tounicode::CMapEntry>,
     font_encodings: &PageFontEncodings,
     encoding_cache: &HashMap<String, Encoding<'_>>,
     cmap_decisions: &mut CMapDecisionCache,
@@ -2622,7 +2632,7 @@ pub(crate) fn extract_text_from_operand(
                         // than dropped.
                         let mut control_destination = false;
                         match entry.primary.lookup_code(code) {
-                            CodeMapping::Text(s) if !s.contains('\u{FFFD}') => {
+                            CodeMapping::Text(s) if !crate::text_quality::has_undecoded(&s) => {
                                 // An entry of a stale CMap that describes
                                 // the slot rather than the glyph reads as
                                 // the font's own Differences say — a
@@ -2670,7 +2680,7 @@ pub(crate) fn extract_text_from_operand(
                         }
                         // 3. Fallback CMap (embedded font cmap)
                         if let Some(fb) = entry.fallback.as_ref().and_then(|c| c.lookup(code)) {
-                            if !fb.contains('\u{FFFD}') {
+                            if !crate::text_quality::has_undecoded(&fb) {
                                 return Some(fb);
                             }
                         }
@@ -2747,7 +2757,9 @@ pub(crate) fn extract_text_from_operand(
                     if is_type0_cid_font && !bytes.is_empty() {
                         let mapped_by_cmap = |b: u8| {
                             let code = b as u16;
-                            let usable = |s: String| !s.is_empty() && !s.contains('\u{FFFD}');
+                            let usable = |s: String| {
+                                !s.is_empty() && !crate::text_quality::has_undecoded(&s)
+                            };
                             entry.primary.lookup(code).is_some_and(usable)
                                 || entry
                                     .fallback
@@ -2790,7 +2802,11 @@ pub(crate) fn extract_text_from_operand(
                         .as_ref()
                         .filter(|_| cmap_decisions.get_choice(key) == Some(CMapChoice::Remapped));
                     let usable = |mapping: CodeMapping| match mapping {
-                        CodeMapping::Text(s) if !s.is_empty() && !s.contains('\u{FFFD}') => Some(s),
+                        CodeMapping::Text(s)
+                            if !s.is_empty() && !crate::text_quality::has_undecoded(&s) =>
+                        {
+                            Some(s)
+                        }
                         _ => None,
                     };
                     // Each byte's reading, and whether it counts as unmapped.
@@ -3041,7 +3057,7 @@ pub(crate) fn extract_text_from_operand(
                     .map(|chunk| u16::from_be_bytes(*chunk))
                     .collect();
                 let text = String::from_utf16_lossy(&utf16);
-                if text.contains('\u{FFFD}') {
+                if crate::text_quality::has_undecoded(&text) {
                     debug!(
                         "utf16 loss produced replacement for font={} bytes_len={}",
                         current_font,
@@ -3081,7 +3097,7 @@ pub(crate) fn extract_text_from_operand(
             if let Some(encoding) = encoding_cache.get(current_font) {
                 if let Ok(text) = Document::decode_text(encoding, bytes) {
                     let text = normalize_cp1252_controls(text, use_cp1252_fallback);
-                    if text.contains('\u{FFFD}') {
+                    if crate::text_quality::has_undecoded(&text) {
                         debug!(
                             "decode_text produced replacement for font={} bytes_len={}",
                             current_font,
@@ -3498,14 +3514,14 @@ mod tests {
         let bytes = vec![0x41_u8, 0x0D, 0x09, 0x42];
         let obj = Object::String(bytes, lopdf::StringFormat::Literal);
         let font_cmaps = FontCMaps::default();
-        let font_tounicode_refs: HashMap<String, u32> = HashMap::new();
-        let inline_cmaps = HashMap::new();
-        let mut font_encodings: PageFontEncodings = HashMap::new();
+        let font_tounicode_refs: HashMap<String, u32> = HashMap::default();
+        let inline_cmaps = HashMap::default();
+        let mut font_encodings: PageFontEncodings = HashMap::default();
         font_encodings.insert(
             "F0".to_string(),
             FontEncoding {
-                differences: FontEncodingMap::new(),
-                identity_overrides: HashMap::new(),
+                differences: FontEncodingMap::default(),
+                identity_overrides: HashMap::default(),
                 blank_codes: Default::default(),
                 base: Some(BaseEncoding::WinAnsi),
                 named: None,
@@ -3513,9 +3529,9 @@ mod tests {
                 sequences: Default::default(),
             },
         );
-        let encoding_cache: HashMap<String, Encoding<'_>> = HashMap::new();
+        let encoding_cache: HashMap<String, Encoding<'_>> = HashMap::default();
         let mut decisions = CMapDecisionCache::new();
-        let mut font_widths: PageFontWidths = HashMap::new();
+        let mut font_widths: PageFontWidths = HashMap::default();
         font_widths.insert("F0".to_string(), make_font_info(&[], 1000, false));
         let (text, _) = extract_text_from_operand(
             &obj,
@@ -3549,19 +3565,19 @@ mod tests {
             cmap
         };
         let decode = |entry: CMapEntry, decisions: &mut CMapDecisionCache, bytes: Vec<u8>| {
-            let mut inline_cmaps = HashMap::new();
+            let mut inline_cmaps = HashMap::default();
             inline_cmaps.insert("F0".to_string(), entry);
             extract_text_from_operand(
                 &Object::String(bytes, lopdf::StringFormat::Literal),
                 "F0",
                 None,
                 &FontCMaps::default(),
-                &HashMap::new(),
+                &HashMap::default(),
                 &inline_cmaps,
-                &HashMap::new(),
-                &HashMap::new(),
+                &HashMap::default(),
+                &HashMap::default(),
                 decisions,
-                &HashMap::new(),
+                &HashMap::default(),
                 &font_kinds("F0", true),
             )
             .map(|(text, _)| text)
@@ -3610,11 +3626,11 @@ mod tests {
     /// The widths of a CID-keyed font `F0`, so a string read through it
     /// takes the two-byte paths.
     fn cid_font_widths() -> PageFontWidths {
-        let mut widths = PageFontWidths::new();
+        let mut widths = PageFontWidths::default();
         widths.insert(
             "F0".to_string(),
             FontWidthInfo {
-                widths: HashMap::new(),
+                widths: HashMap::default(),
                 default_width: 600,
                 space_width: 600,
                 is_cid: true,
@@ -3628,7 +3644,7 @@ mod tests {
     /// The kinds `build_font_kinds` records for a page whose one font,
     /// `name`, is composite or simple.
     fn font_kinds(name: &str, composite: bool) -> PageFontKinds {
-        PageFontKinds::from([(name.to_string(), composite)])
+        PageFontKinds::from_iter([(name.to_string(), composite)])
     }
 
     /// `bytes` read through a Type0 font whose only CMap is `primary`, with
@@ -3637,7 +3653,7 @@ mod tests {
         primary: crate::tounicode::ToUnicodeCMap,
         bytes: Vec<u8>,
     ) -> (Option<String>, PendingCoverage) {
-        let mut inline_cmaps = HashMap::new();
+        let mut inline_cmaps = HashMap::default();
         inline_cmaps.insert(
             "F0".to_string(),
             crate::tounicode::CMapEntry {
@@ -3652,10 +3668,10 @@ mod tests {
             "F0",
             Some("AAAAAA+Font"),
             &FontCMaps::default(),
-            &HashMap::new(),
+            &HashMap::default(),
             &inline_cmaps,
-            &HashMap::new(),
-            &HashMap::new(),
+            &HashMap::default(),
+            &HashMap::default(),
             &mut decisions,
             &cid_font_widths(),
             &font_kinds("F0", true),
@@ -3760,7 +3776,7 @@ mod tests {
         primary.char_map.insert(0x54, "T".to_string());
         primary.char_map.insert(0x65, "e".to_string());
         primary.refresh_gap_fills();
-        let mut inline_cmaps = HashMap::new();
+        let mut inline_cmaps = HashMap::default();
         inline_cmaps.insert(
             "F0".to_string(),
             CMapEntry {
@@ -3769,19 +3785,19 @@ mod tests {
                 fallback: None,
             },
         );
-        for kinds in [font_kinds("F0", false), PageFontKinds::new()] {
+        for kinds in [font_kinds("F0", false), PageFontKinds::default()] {
             let mut decisions = CMapDecisionCache::new();
             let text = extract_text_from_operand(
                 &Object::String(b"Te".to_vec(), lopdf::StringFormat::Literal),
                 "F0",
                 Some("AAAAAA+Font"),
                 &FontCMaps::default(),
-                &HashMap::new(),
+                &HashMap::default(),
                 &inline_cmaps,
-                &HashMap::new(),
-                &HashMap::new(),
+                &HashMap::default(),
+                &HashMap::default(),
                 &mut decisions,
-                &HashMap::new(),
+                &HashMap::default(),
                 &kinds,
             )
             .map(|(text, _)| text);
@@ -3799,7 +3815,7 @@ mod tests {
         };
         primary.char_map.insert(36, "A".to_string());
         primary.refresh_gap_fills();
-        let mut inline_cmaps = HashMap::new();
+        let mut inline_cmaps = HashMap::default();
         inline_cmaps.insert(
             "F0".to_string(),
             CMapEntry {
@@ -3814,10 +3830,10 @@ mod tests {
             "F0",
             Some(""),
             &FontCMaps::default(),
-            &HashMap::new(),
+            &HashMap::default(),
             &inline_cmaps,
-            &HashMap::new(),
-            &HashMap::new(),
+            &HashMap::default(),
+            &HashMap::default(),
             &mut decisions,
             &cid_font_widths(),
             &font_kinds("F0", true),
@@ -3882,7 +3898,7 @@ mod tests {
         };
         // The ToUnicode CMap has the first byte, the embedded program's cmap
         // the other two: every byte is read, none is unmapped.
-        let mut inline_cmaps = HashMap::new();
+        let mut inline_cmaps = HashMap::default();
         inline_cmaps.insert(
             "F0".to_string(),
             CMapEntry {
@@ -3897,10 +3913,10 @@ mod tests {
             "F0",
             Some("AAAAAA+Font"),
             &FontCMaps::default(),
-            &HashMap::new(),
+            &HashMap::default(),
             &inline_cmaps,
-            &HashMap::new(),
-            &HashMap::new(),
+            &HashMap::default(),
+            &HashMap::default(),
             &mut decisions,
             &cid_font_widths(),
             &font_kinds("F0", true),
@@ -3947,6 +3963,46 @@ mod tests {
     }
 
     #[test]
+    fn numbered_names_resolve_through_fontfile3_when_fontfile2_is_not_a_reference() {
+        // The glyph-names fixture's second font names glyphs by index and
+        // embeds its program as FontFile2. A descriptor whose FontFile2 is
+        // not a reference must not stop the lookup: the program under
+        // FontFile3 still resolves the names.
+        let doc = Document::load("tests/fixtures/glyph_names_in_embedded_fonts.pdf").unwrap();
+        let mut doc = doc;
+        let page_id = *doc.get_pages().get(&1).unwrap();
+        let fonts = doc.get_page_fonts(page_id).unwrap();
+        let font = (*fonts.get(&b"F2".to_vec()).expect("F2")).clone();
+        let names = vec![
+            (0x41_u8, "g1".to_string()),
+            (0x42, "g2".to_string()),
+            (0x43, "glyph3".to_string()),
+        ];
+        let expected: HashMap<u8, String> =
+            [(0x41, "\u{03B4}"), (0x42, "\u{03B5}"), (0x43, "\u{03B6}")]
+                .into_iter()
+                .map(|(code, text)| (code, text.to_string()))
+                .collect();
+        assert_eq!(
+            glyph_index_chars(&doc, &font, &names, &mut FontStyleCache::new()),
+            expected
+        );
+        // Move the program to FontFile3 and leave a non-reference FontFile2.
+        let descriptor_ref = font.get(b"FontDescriptor").unwrap().as_reference().unwrap();
+        let mut descriptor = doc.get_dictionary(descriptor_ref).unwrap().clone();
+        let program = descriptor.get(b"FontFile2").unwrap().clone();
+        descriptor.set("FontFile3", program);
+        descriptor.set("FontFile2", Object::Integer(0));
+        let new_descriptor = doc.add_object(descriptor);
+        let mut moved = font.clone();
+        moved.set("FontDescriptor", Object::Reference(new_descriptor));
+        assert_eq!(
+            glyph_index_chars(&doc, &moved, &names, &mut FontStyleCache::new()),
+            expected
+        );
+    }
+
+    #[test]
     fn a_string_of_named_but_unmapped_codes_reads_as_nothing_without_a_base() {
         // A subset whose Differences name every code it uses (`gid00016`…)
         // without a program that resolves them, no base encoding and no
@@ -3956,14 +4012,14 @@ mod tests {
         let bytes = vec![0x81_u8, 0x82, 0x9B];
         let obj = Object::String(bytes, lopdf::StringFormat::Literal);
         let font_cmaps = FontCMaps::default();
-        let font_tounicode_refs: HashMap<String, u32> = HashMap::new();
-        let inline_cmaps = HashMap::new();
-        let mut font_encodings: PageFontEncodings = HashMap::new();
+        let font_tounicode_refs: HashMap<String, u32> = HashMap::default();
+        let inline_cmaps = HashMap::default();
+        let mut font_encodings: PageFontEncodings = HashMap::default();
         font_encodings.insert(
             "F0".to_string(),
             FontEncoding {
-                differences: FontEncodingMap::new(),
-                identity_overrides: HashMap::new(),
+                differences: FontEncodingMap::default(),
+                identity_overrides: HashMap::default(),
                 blank_codes: Default::default(),
                 base: None,
                 named: None,
@@ -3971,9 +4027,9 @@ mod tests {
                 sequences: Default::default(),
             },
         );
-        let encoding_cache: HashMap<String, Encoding<'_>> = HashMap::new();
+        let encoding_cache: HashMap<String, Encoding<'_>> = HashMap::default();
         let mut decisions = CMapDecisionCache::new();
-        let mut font_widths: PageFontWidths = HashMap::new();
+        let mut font_widths: PageFontWidths = HashMap::default();
         font_widths.insert("F0".to_string(), make_font_info(&[], 1000, false));
         let decoded = extract_text_from_operand(
             &obj,
@@ -4028,14 +4084,14 @@ mod tests {
             lopdf::StringFormat::Literal,
         );
         let font_cmaps = FontCMaps::default();
-        let font_tounicode_refs: HashMap<String, u32> = HashMap::new();
-        let inline_cmaps = HashMap::new();
-        let mut font_encodings: PageFontEncodings = HashMap::new();
+        let font_tounicode_refs: HashMap<String, u32> = HashMap::default();
+        let inline_cmaps = HashMap::default();
+        let mut font_encodings: PageFontEncodings = HashMap::default();
         font_encodings.insert(
             "F0".to_string(),
             FontEncoding {
                 differences: result.map.clone(),
-                identity_overrides: HashMap::new(),
+                identity_overrides: HashMap::default(),
                 blank_codes: Default::default(),
                 base: Some(BaseEncoding::WinAnsi),
                 named: None,
@@ -4043,9 +4099,9 @@ mod tests {
                 sequences: result.sequences.clone(),
             },
         );
-        let encoding_cache: HashMap<String, Encoding<'_>> = HashMap::new();
+        let encoding_cache: HashMap<String, Encoding<'_>> = HashMap::default();
         let mut decisions = CMapDecisionCache::new();
-        let mut font_widths: PageFontWidths = HashMap::new();
+        let mut font_widths: PageFontWidths = HashMap::default();
         font_widths.insert("F0".to_string(), make_font_info(&[], 1000, false));
         let (text, _) = extract_text_from_operand(
             &obj,
@@ -4063,6 +4119,184 @@ mod tests {
         .expect("text decoded");
         // "ft", a space, "ffi", "a"; the unreadable `f_zzz` code reads as nothing.
         assert_eq!(text, "ft ffia");
+    }
+
+    #[test]
+    fn codes_differences_name_but_do_not_read_are_measured_as_they_read() {
+        // `[0x3D /= 0x3B /;]` on a standard face without widths: the font
+        // gets no encoding, so the codes read as `=` and `;`, and the width
+        // fallback measures them as those characters.
+        let doc = Document::new();
+        let font = lopdf::dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Times-Roman",
+            "Encoding" => Object::Dictionary(lopdf::dictionary! {
+                "Type" => "Encoding",
+                "Differences" => Object::Array(vec![
+                    Object::Integer(0x3D),
+                    Object::Name(b"=".to_vec()),
+                    Object::Integer(0x3B),
+                    Object::Name(b";".to_vec()),
+                ])
+            })
+        };
+        let widths =
+            base14_fallback_widths(&doc, &font, &mut FontStyleCache::new()).expect("widths");
+        for (code, ch) in [(0x3D_u16, '='), (0x3B, ';')] {
+            assert_eq!(
+                widths.widths.get(&code).copied(),
+                crate::extractor::base14::base14_char_width("Times-Roman", ch),
+                "{ch}"
+            );
+        }
+        // With a base encoding the font keeps an encoding: a code named by
+        // the character it is still reads as it, and a code named by a name
+        // that does not read reads as nothing and has no width either.
+        let mut based = font.clone();
+        based.set(
+            "Encoding",
+            Object::Dictionary(lopdf::dictionary! {
+                "Type" => "Encoding",
+                "BaseEncoding" => "WinAnsiEncoding",
+                "Differences" => Object::Array(vec![
+                    Object::Integer(0x3D),
+                    Object::Name(b"=".to_vec()),
+                    Object::Name(b"f_zzz".to_vec()),
+                ])
+            }),
+        );
+        let widths =
+            base14_fallback_widths(&doc, &based, &mut FontStyleCache::new()).expect("widths");
+        assert_eq!(
+            widths.widths.get(&0x3D).copied(),
+            crate::extractor::base14::base14_char_width("Times-Roman", '=')
+        );
+        assert_eq!(widths.widths.get(&0x3E), None);
+    }
+
+    #[test]
+    fn a_program_whose_names_read_nothing_leaves_its_notdef_codes_as_they_read() {
+        // A standard face without widths or `/Encoding` whose embedded Type 1
+        // program puts one name at 0x41 and leaves every other code at
+        // `.notdef`. A name nothing reads (a private code point) gives the
+        // font no encoding, so 0x42 reads as `B` and is measured as `B`; a
+        // name that reads gives it one, and 0x42 reads as nothing, with no
+        // width.
+        let face = |name: &str| {
+            let mut doc = Document::with_version("1.4");
+            let mut program = format!(
+                "%!PS-AdobeFont-1.0: Face 1.0\n11 dict begin\n/FontName /Face def\n\
+                 /FontType 1 def\n/Encoding 256 array\n\
+                 0 1 255 {{1 index exch /.notdef put}} for\ndup 65 /{name} put\n\
+                 readonly def\ncurrentdict end\ncurrentfile eexec\n"
+            )
+            .into_bytes();
+            program.extend_from_slice(&[0xd9, 0xd6, 0x6f, 0x63]);
+            let file = doc.add_object(lopdf::Stream::new(dictionary! {}, program));
+            let descriptor = doc.add_object(dictionary! {
+                "Type" => "FontDescriptor",
+                "FontName" => "Times-Roman",
+                "FontFile" => Object::Reference(file),
+            });
+            let font = dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type1",
+                "BaseFont" => "Times-Roman",
+                "FontDescriptor" => Object::Reference(descriptor),
+            };
+            (doc, font)
+        };
+        for (name, keeps_encoding) in [("uniE000", false), ("Alpha", true)] {
+            let (doc, font) = face(name);
+            let fonts = std::collections::BTreeMap::from([(b"F1".to_vec(), &font)]);
+            let (encodings, _) = build_font_encodings(
+                &doc,
+                &fonts,
+                &FontCMaps::from_doc(&doc),
+                &mut FontStyleCache::new(),
+            );
+            assert_eq!(encodings.contains_key("F1"), keeps_encoding, "{name}");
+            let widths =
+                base14_fallback_widths(&doc, &font, &mut FontStyleCache::new()).expect("widths");
+            let expected = if keeps_encoding {
+                None
+            } else {
+                crate::extractor::base14::base14_char_width("Times-Roman", 'B')
+            };
+            assert_eq!(widths.widths.get(&0x42).copied(), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_code_named_twice_keeps_its_last_name_in_text_and_width() {
+        // `[0x40 /f_i 0x40 /a]`: the later single-character name wins, in
+        // the Differences map and in the base-14 width fallback alike; the
+        // reverse order leaves the ligature.
+        let doc = Document::new();
+        let font = |names: Vec<&[u8]>| {
+            let mut differences = Vec::new();
+            for name in names {
+                differences.push(Object::Integer(0x40));
+                differences.push(Object::Name(name.to_vec()));
+            }
+            lopdf::dictionary! {
+                "Type" => "Font",
+                "Subtype" => "Type1",
+                "BaseFont" => "Helvetica",
+                "Encoding" => Object::Dictionary(lopdf::dictionary! {
+                    "Type" => "Encoding",
+                    "Differences" => Object::Array(differences)
+                })
+            }
+        };
+        let last_letter = font(vec![b"f_i", b"a"]);
+        let result = parse_font_encoding(&doc, &last_letter).expect("parsed");
+        assert_eq!(result.map.get(&0x40), Some(&'a'));
+        assert!(!result.sequences.contains_key(&0x40));
+        let widths =
+            base14_fallback_widths(&doc, &last_letter, &mut FontStyleCache::new()).expect("widths");
+        assert_eq!(
+            widths.widths.get(&0x40).copied(),
+            crate::extractor::base14::base14_char_width("Helvetica", 'a')
+        );
+        let last_ligature = font(vec![b"a", b"f_i"]);
+        let result = parse_font_encoding(&doc, &last_ligature).expect("parsed");
+        assert_eq!(result.sequences.get(&0x40).map(String::as_str), Some("fi"));
+        assert!(!result.map.contains_key(&0x40));
+        let widths = base14_fallback_widths(&doc, &last_ligature, &mut FontStyleCache::new())
+            .expect("widths");
+        let fi: u16 = ['f', 'i']
+            .into_iter()
+            .map(|ch| crate::extractor::base14::base14_char_width("Helvetica", ch).unwrap())
+            .sum();
+        assert_eq!(widths.widths.get(&0x40).copied(), Some(fi));
+    }
+
+    #[test]
+    fn a_sequence_of_many_letters_saturates_its_width() {
+        // A `uni` name strings together any number of code points; the
+        // base-14 width of such a code saturates instead of wrapping (or,
+        // in a debug build, overflowing) when its letters outgrow a width.
+        let doc = Document::new();
+        let name = format!("uni{}", "0041".repeat(100));
+        let font = lopdf::dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "Encoding" => Object::Dictionary(lopdf::dictionary! {
+                "Type" => "Encoding",
+                "Differences" => Object::Array(vec![
+                    Object::Integer(0x40),
+                    Object::Name(name.into_bytes()),
+                ])
+            })
+        };
+        let result = parse_font_encoding(&doc, &font).expect("parsed");
+        assert_eq!(result.sequences.get(&0x40).map(String::len), Some(100));
+        let widths =
+            base14_fallback_widths(&doc, &font, &mut FontStyleCache::new()).expect("widths");
+        assert_eq!(widths.widths.get(&0x40).copied(), Some(u16::MAX));
     }
 
     #[test]
@@ -4099,6 +4333,144 @@ mod tests {
     }
 
     #[test]
+    fn a_numbered_name_the_program_reads_as_letters_decodes_and_measures_so() {
+        // The ligature fixture's program names a glyph `f_t`. A font that
+        // reaches that glyph by number after naming the code `a` reads the
+        // code as "ft" — the program's reading of its last name — in its
+        // encoding and, for a standard-14 face without widths, in the
+        // width fallback; named `a` last, the code is `a` in both.
+        let doc = Document::load("tests/fixtures/ligature_glyph_names.pdf").unwrap();
+        let page_id = *doc.get_pages().get(&1).unwrap();
+        let fonts = doc.get_page_fonts(page_id).unwrap();
+        let fixture = (*fonts.get(&b"F1".to_vec()).expect("F1")).clone();
+        let descriptor = resolve_dict(&doc, fixture.get(b"FontDescriptor").unwrap()).unwrap();
+        let program_ref = descriptor
+            .get(b"FontFile2")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        let program = font_file_data(&doc, program_ref).expect("program");
+        let face = ttf_parser::Face::parse(&program, 0).unwrap();
+        let ft = format!("g{}", face.glyph_index_by_name("f_t").unwrap().0);
+        let font = |names: Vec<&[u8]>| {
+            let mut differences = Vec::new();
+            for name in names {
+                differences.push(Object::Integer(0x41));
+                differences.push(Object::Name(name.to_vec()));
+            }
+            let mut dict = fixture.clone();
+            dict.set("BaseFont", Object::Name(b"Helvetica".to_vec()));
+            dict.remove(b"Widths");
+            dict.remove(b"FirstChar");
+            dict.remove(b"LastChar");
+            dict.set(
+                "Encoding",
+                Object::Dictionary(lopdf::dictionary! {
+                    "Type" => "Encoding",
+                    "Differences" => Object::Array(differences)
+                }),
+            );
+            dict
+        };
+        let width =
+            |ch: char| crate::extractor::base14::base14_char_width("Helvetica", ch).unwrap();
+        let encoding_of = |dict: &lopdf::Dictionary| {
+            let mut resources = std::collections::BTreeMap::new();
+            resources.insert(b"F1".to_vec(), dict);
+            let (mut encodings, has_gid_fonts) = build_font_encodings(
+                &doc,
+                &resources,
+                &FontCMaps::default(),
+                &mut FontStyleCache::new(),
+            );
+            (encodings.remove("F1").expect("encoding"), has_gid_fonts)
+        };
+
+        let numbered_last = font(vec![b"a", ft.as_bytes()]);
+        let (encoding, has_gid_fonts) = encoding_of(&numbered_last);
+        assert_eq!(
+            encoding.sequences.get(&0x41).map(String::as_str),
+            Some("ft")
+        );
+        assert!(!encoding.differences.contains_key(&0x41));
+        assert!(!has_gid_fonts);
+        let widths = base14_fallback_widths(&doc, &numbered_last, &mut FontStyleCache::new())
+            .expect("widths");
+        assert_eq!(
+            widths.widths.get(&0x41).copied(),
+            Some(width('f') + width('t'))
+        );
+
+        let letter_last = font(vec![ft.as_bytes(), b"a"]);
+        let (encoding, _) = encoding_of(&letter_last);
+        assert_eq!(encoding.differences.get(&0x41), Some(&'a'));
+        assert!(!encoding.sequences.contains_key(&0x41));
+        let widths =
+            base14_fallback_widths(&doc, &letter_last, &mut FontStyleCache::new()).expect("widths");
+        assert_eq!(widths.widths.get(&0x41).copied(), Some(width('a')));
+    }
+
+    #[test]
+    fn a_font_whose_names_all_read_as_nothing_keeps_the_single_byte_fallback() {
+        // `/Differences [0x3D /= 0x3B /;]`: glyphs named by the character
+        // itself, names the glyph list does not know. Such a font gets no
+        // encoding, so its codes read through the single-byte fallback as
+        // the characters they are; with an encoding they would read as
+        // nothing and the text would lose its punctuation.
+        let doc = Document::new();
+        let font = lopdf::dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Times-Roman",
+            "Encoding" => Object::Dictionary(lopdf::dictionary! {
+                "Type" => "Encoding",
+                "Differences" => Object::Array(vec![
+                    Object::Integer(0x3D),
+                    Object::Name(b"=".to_vec()),
+                    Object::Integer(0x3B),
+                    Object::Name(b";".to_vec()),
+                ])
+            })
+        };
+        let mut resources = std::collections::BTreeMap::new();
+        resources.insert(b"F0".to_vec(), &font);
+        let (font_encodings, _) = build_font_encodings(
+            &doc,
+            &resources,
+            &FontCMaps::default(),
+            &mut FontStyleCache::new(),
+        );
+        assert!(!font_encodings.contains_key("F0"));
+
+        let obj = Object::String(
+            vec![0x61_u8, 0x3D, 0x62, 0x3B],
+            lopdf::StringFormat::Literal,
+        );
+        let font_cmaps = FontCMaps::default();
+        let font_tounicode_refs: HashMap<String, u32> = HashMap::default();
+        let inline_cmaps = HashMap::default();
+        let encoding_cache: HashMap<String, Encoding<'_>> = HashMap::default();
+        let mut decisions = CMapDecisionCache::new();
+        let mut font_widths: PageFontWidths = HashMap::default();
+        font_widths.insert("F0".to_string(), make_font_info(&[], 1000, false));
+        let (text, _) = extract_text_from_operand(
+            &obj,
+            "F0",
+            Some("Times-Roman"),
+            &font_cmaps,
+            &font_tounicode_refs,
+            &inline_cmaps,
+            &font_encodings,
+            &encoding_cache,
+            &mut decisions,
+            &font_widths,
+            &font_kinds("F0", false),
+        )
+        .expect("text decoded");
+        assert_eq!(text, "a=b;");
+    }
+
+    #[test]
     fn a_named_but_unmapped_code_reads_as_nothing() {
         // A subset names code 0x81 `gid00136` over a WinAnsi base: the
         // name could not be mapped, and neither WinAnsi's bullet at 0x81
@@ -4107,14 +4479,14 @@ mod tests {
         let bytes = vec![0x41_u8, 0x81, 0x42];
         let obj = Object::String(bytes, lopdf::StringFormat::Literal);
         let font_cmaps = FontCMaps::default();
-        let font_tounicode_refs: HashMap<String, u32> = HashMap::new();
-        let inline_cmaps = HashMap::new();
-        let mut font_encodings: PageFontEncodings = HashMap::new();
+        let font_tounicode_refs: HashMap<String, u32> = HashMap::default();
+        let inline_cmaps = HashMap::default();
+        let mut font_encodings: PageFontEncodings = HashMap::default();
         font_encodings.insert(
             "F0".to_string(),
             FontEncoding {
-                differences: FontEncodingMap::new(),
-                identity_overrides: HashMap::new(),
+                differences: FontEncodingMap::default(),
+                identity_overrides: HashMap::default(),
                 blank_codes: Default::default(),
                 base: Some(BaseEncoding::WinAnsi),
                 named: None,
@@ -4122,9 +4494,9 @@ mod tests {
                 sequences: Default::default(),
             },
         );
-        let encoding_cache: HashMap<String, Encoding<'_>> = HashMap::new();
+        let encoding_cache: HashMap<String, Encoding<'_>> = HashMap::default();
         let mut decisions = CMapDecisionCache::new();
-        let mut font_widths: PageFontWidths = HashMap::new();
+        let mut font_widths: PageFontWidths = HashMap::default();
         font_widths.insert("F0".to_string(), make_font_info(&[], 1000, false));
         let (text, _) = extract_text_from_operand(
             &obj,
@@ -4159,6 +4531,73 @@ mod tests {
         )
         .expect("text decoded");
         assert_eq!(text, "A\u{2022}B");
+    }
+
+    #[test]
+    fn builtin_symbol_encoding_yields_to_a_named_encoding_however_it_is_written() {
+        let mut doc = Document::new();
+        let symbol = lopdf::dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Symbol"
+        };
+        assert_eq!(
+            builtin_base_encoding(&doc, &symbol),
+            Some(BaseEncoding::Symbol)
+        );
+        // A named encoding replaces the built-in one, as a name or as a
+        // reference to one.
+        let mut direct = symbol.clone();
+        direct.set("Encoding", Object::Name(b"WinAnsiEncoding".to_vec()));
+        assert_eq!(builtin_base_encoding(&doc, &direct), None);
+        let name_id = doc.add_object(Object::Name(b"WinAnsiEncoding".to_vec()));
+        let mut indirect = symbol.clone();
+        indirect.set("Encoding", Object::Reference(name_id));
+        assert_eq!(builtin_base_encoding(&doc, &indirect), None);
+        // The font's own built-in encoding, named outright.
+        let mut own = symbol.clone();
+        own.set("Encoding", Object::Name(b"SymbolEncoding".to_vec()));
+        assert_eq!(
+            builtin_base_encoding(&doc, &own),
+            Some(BaseEncoding::Symbol)
+        );
+        let mut other = symbol.clone();
+        other.set("Encoding", Object::Name(b"ZapfDingbatsEncoding".to_vec()));
+        assert_eq!(builtin_base_encoding(&doc, &other), None);
+        let helvetica = lopdf::dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica"
+        };
+        assert_eq!(builtin_base_encoding(&doc, &helvetica), None);
+        // The width fallback follows the same choice: code 0x61 is alpha's
+        // advance through the built-in encoding, and has no Symbol glyph
+        // (so no width) under a named Latin encoding.
+        let alpha = crate::extractor::base14::base14_char_width("Symbol", '\u{03B1}');
+        assert!(alpha.is_some());
+        let widths = base14_fallback_widths(&doc, &symbol, &mut FontStyleCache::new())
+            .expect("Symbol widths");
+        assert_eq!(widths.widths.get(&0x61).copied(), alpha);
+        let widths = base14_fallback_widths(&doc, &indirect, &mut FontStyleCache::new())
+            .expect("Symbol widths");
+        assert_eq!(widths.widths.get(&0x61), None);
+        // A control byte gets a width only through the Differences, the
+        // one way the decoder reads it.
+        let mut remapped = symbol.clone();
+        remapped.set(
+            "Encoding",
+            Object::Dictionary(lopdf::dictionary! {
+                "Type" => "Encoding",
+                "Differences" => Object::Array(vec![Object::Integer(0x01), Object::Name(b"alpha".to_vec())])
+            }),
+        );
+        let widths = base14_fallback_widths(&doc, &remapped, &mut FontStyleCache::new())
+            .expect("Symbol widths");
+        assert_eq!(widths.widths.get(&0x01).copied(), alpha);
+        assert_eq!(widths.widths.get(&0x09), None);
+        let widths = base14_fallback_widths(&doc, &symbol, &mut FontStyleCache::new())
+            .expect("Symbol widths");
+        assert_eq!(widths.widths.get(&0x01), None);
     }
 
     #[test]
@@ -4323,6 +4762,551 @@ mod tests {
             units_scale: 0.001,
             wmode: 0,
         }
+    }
+
+    fn doc_with_descriptor(descriptor: lopdf::Dictionary) -> (Document, lopdf::Dictionary) {
+        let mut doc = Document::with_version("1.4");
+        let desc_id = doc.add_object(descriptor);
+        let font_dict = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "TrueType",
+            "BaseFont" => "Tc1",
+            "FontDescriptor" => desc_id,
+        };
+        (doc, font_dict)
+    }
+
+    #[test]
+    fn descriptor_italic_angle_sets_italic() {
+        // Subset font with an opaque BaseFont name ("Tc1") — the name
+        // heuristic sees nothing, the descriptor carries the truth.
+        let (doc, font_dict) = doc_with_descriptor(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "Tc1",
+            "ItalicAngle" => -12,
+            "Flags" => 32,
+        });
+        assert_eq!(
+            font_style(&doc, &font_dict, &mut FontStyleCache::new()).flags(),
+            (true, false)
+        );
+    }
+
+    #[test]
+    fn descriptor_italic_flag_bit_sets_italic() {
+        let (doc, font_dict) = doc_with_descriptor(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "Tc1",
+            "ItalicAngle" => 0,
+            "Flags" => 64, // bit 7: Italic
+        });
+        assert_eq!(
+            font_style(&doc, &font_dict, &mut FontStyleCache::new()).flags(),
+            (true, false)
+        );
+    }
+
+    #[test]
+    fn descriptor_force_bold_flag_sets_bold() {
+        let (doc, font_dict) = doc_with_descriptor(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "Tc1",
+            "ItalicAngle" => 0,
+            "Flags" => 1 << 18, // ForceBold
+        });
+        assert_eq!(
+            font_style(&doc, &font_dict, &mut FontStyleCache::new()).flags(),
+            (false, true)
+        );
+    }
+
+    #[test]
+    fn tiny_italic_angle_is_not_italic() {
+        // A token 1-degree slant is optical correction, not italic.
+        let (doc, font_dict) = doc_with_descriptor(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "Tc1",
+            "ItalicAngle" => lopdf::Object::Real(-1.0),
+            "Flags" => 32,
+        });
+        assert_eq!(
+            font_style(&doc, &font_dict, &mut FontStyleCache::new()).flags(),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn missing_descriptor_yields_no_flags() {
+        let doc = Document::with_version("1.4");
+        let font_dict = dictionary! { "Type" => "Font", "BaseFont" => "Tc1" };
+        assert_eq!(
+            font_style(&doc, &font_dict, &mut FontStyleCache::new()).flags(),
+            (false, false)
+        );
+    }
+
+    /// Synthetic sfnt containing just the tables needed to parse a face.
+    /// No source-document font bytes are needed for these style tests.
+    fn sfnt_with_style(mac_style: u16, os2_selection: Option<u16>) -> Vec<u8> {
+        sfnt_with_style_and_weight(mac_style, os2_selection.map(|selection| (selection, 0)))
+    }
+
+    /// [`sfnt_with_style`] whose OS/2 table also carries a `usWeightClass`.
+    fn sfnt_with_style_and_weight(mac_style: u16, os2: Option<(u16, u16)>) -> Vec<u8> {
+        sfnt_with_tables(mac_style, os2, None)
+    }
+
+    /// [`sfnt_with_style_and_weight`] with a `post` table whose
+    /// `isFixedPitch` is `fixed_pitch`, when given.
+    fn sfnt_with_tables(
+        mac_style: u16,
+        os2: Option<(u16, u16)>,
+        fixed_pitch: Option<bool>,
+    ) -> Vec<u8> {
+        let mut head = vec![0u8; 54];
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes()); // unitsPerEm
+        head[44..46].copy_from_slice(&mac_style.to_be_bytes());
+        let hhea = vec![0u8; 36];
+        let mut maxp = vec![0u8; 6];
+        maxp[..4].copy_from_slice(&0x00005000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&1u16.to_be_bytes()); // numGlyphs
+        let mut tables = vec![(*b"head", head), (*b"hhea", hhea), (*b"maxp", maxp)];
+        if let Some((selection, weight_class)) = os2 {
+            let mut os2 = vec![0u8; 78]; // version 0
+            os2[4..6].copy_from_slice(&weight_class.to_be_bytes()); // usWeightClass
+            os2[62..64].copy_from_slice(&selection.to_be_bytes()); // fsSelection
+            tables.push((*b"OS/2", os2));
+        }
+        if let Some(fixed_pitch) = fixed_pitch {
+            let mut post = vec![0u8; 32]; // version 3.0: header only
+            post[..4].copy_from_slice(&0x00030000u32.to_be_bytes());
+            post[12..16].copy_from_slice(&u32::from(fixed_pitch).to_be_bytes()); // isFixedPitch
+            tables.push((*b"post", post));
+        }
+        sfnt_from_tables(tables)
+    }
+
+    /// An sfnt holding `tables`, in tag order.
+    fn sfnt_from_tables(mut tables: Vec<([u8; 4], Vec<u8>)>) -> Vec<u8> {
+        tables.sort_by_key(|(tag, _)| *tag);
+        let count = tables.len();
+        let mut data = vec![0u8; 12 + count * 16];
+        data[..4].copy_from_slice(&0x00010000u32.to_be_bytes());
+        data[4..6].copy_from_slice(&(count as u16).to_be_bytes());
+        for (i, (tag, table)) in tables.into_iter().enumerate() {
+            let offset = data.len() as u32;
+            let record = 12 + i * 16;
+            data[record..record + 4].copy_from_slice(&tag);
+            data[record + 8..record + 12].copy_from_slice(&offset.to_be_bytes());
+            data[record + 12..record + 16].copy_from_slice(&(table.len() as u32).to_be_bytes());
+            data.extend_from_slice(&table);
+            while !data.len().is_multiple_of(4) {
+                data.push(0);
+            }
+        }
+        data
+    }
+
+    /// A TrueType program of `names.len()` glyphs whose `post` table names
+    /// glyph `i` `names[i]` (`None` leaves it `.notdef`), with no `cmap`,
+    /// so that a simple font addresses glyph `i` by code `i`, and a `glyf`
+    /// table in which every glyph is empty: each has an advance and no
+    /// outline.
+    fn sfnt_with_glyph_names(names: &[Option<&str>]) -> Vec<u8> {
+        sfnt_with_glyph_names_and_outlines(names, true)
+    }
+
+    /// [`sfnt_with_glyph_names`] without the outline table when `outlines`
+    /// is false: a face that says nothing of its glyphs' outlines.
+    fn sfnt_with_glyph_names_and_outlines(names: &[Option<&str>], outlines: bool) -> Vec<u8> {
+        let num_glyphs = names.len() as u16;
+        let mut head = vec![0u8; 54];
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes()); // unitsPerEm
+        head[50..52].copy_from_slice(&1i16.to_be_bytes()); // long loca offsets
+        let hhea = vec![0u8; 36];
+        let mut maxp = vec![0u8; 6];
+        maxp[..4].copy_from_slice(&0x00005000u32.to_be_bytes());
+        maxp[4..6].copy_from_slice(&num_glyphs.to_be_bytes());
+        // post format 2: an index per glyph, 0 for `.notdef`, 258 onwards
+        // for the names that follow as Pascal strings.
+        let mut post = Vec::new();
+        post.extend(0x0002_0000u32.to_be_bytes());
+        post.extend([0u8; 28]);
+        post.extend(num_glyphs.to_be_bytes());
+        let mut strings = Vec::new();
+        let mut next_index = 258u16;
+        for name in names {
+            match name {
+                Some(name) => {
+                    post.extend(next_index.to_be_bytes());
+                    next_index += 1;
+                    strings.push(name.len() as u8);
+                    strings.extend(name.as_bytes());
+                }
+                None => post.extend(0u16.to_be_bytes()),
+            }
+        }
+        post.extend(strings);
+        let mut tables = vec![
+            (*b"head", head),
+            (*b"hhea", hhea),
+            (*b"maxp", maxp),
+            (*b"post", post),
+        ];
+        if outlines {
+            // Every glyph starts and ends at offset 0 of an empty `glyf`.
+            let loca = vec![0u8; 4 * (usize::from(num_glyphs) + 1)];
+            tables.push((*b"loca", loca));
+            tables.push((*b"glyf", Vec::new()));
+        }
+        sfnt_from_tables(tables)
+    }
+
+    fn descriptor_flags_from_sfnt(mac_style: u16, os2_selection: Option<u16>) -> (bool, bool) {
+        let mut doc = Document::with_version("1.4");
+        let font_file = doc.add_object(lopdf::Stream::new(
+            dictionary! {},
+            sfnt_with_style(mac_style, os2_selection),
+        ));
+        let descriptor = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "ABCDEF+OpaqueFace",
+            "Flags" => 4,
+            "ItalicAngle" => 0,
+            "FontFile2" => font_file,
+        });
+        let font_dict = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "TrueType",
+            "BaseFont" => "ABCDEF+OpaqueFace",
+            "FontDescriptor" => descriptor,
+        };
+        font_style(&doc, &font_dict, &mut FontStyleCache::new()).flags()
+    }
+
+    #[test]
+    fn embedded_mac_bold_without_os2_survives_opaque_subset_names() {
+        assert_eq!(descriptor_flags_from_sfnt(1, None), (false, true));
+        assert_eq!(descriptor_flags_from_sfnt(0, None), (false, false));
+        // Italic and other macStyle bits must not imply bold.
+        assert_eq!(descriptor_flags_from_sfnt(2, None), (false, false));
+    }
+
+    #[test]
+    fn embedded_os2_bold_remains_authoritative() {
+        assert_eq!(descriptor_flags_from_sfnt(0, Some(1 << 5)), (false, true));
+        assert_eq!(descriptor_flags_from_sfnt(1, Some(1 << 6)), (false, false));
+    }
+
+    /// A TrueType font dictionary embedding `font_file`, with the given
+    /// BaseFont and descriptor entries on top of the plain flags.
+    fn embedded_font(
+        base_font: &str,
+        font_file: Vec<u8>,
+        descriptor_extra: lopdf::Dictionary,
+    ) -> (Document, lopdf::Dictionary) {
+        let mut doc = Document::with_version("1.4");
+        let font_file = doc.add_object(lopdf::Stream::new(dictionary! {}, font_file));
+        let mut descriptor = dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => base_font,
+            "Flags" => 4,
+            "ItalicAngle" => 0,
+            "FontFile2" => font_file,
+        };
+        for (key, value) in descriptor_extra.into_iter() {
+            descriptor.set(key.clone(), value.clone());
+        }
+        let descriptor = doc.add_object(descriptor);
+        let font_dict = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "TrueType",
+            "BaseFont" => base_font,
+            "FontDescriptor" => descriptor,
+        };
+        (doc, font_dict)
+    }
+
+    #[test]
+    fn weight_class_comes_from_the_embedded_os2_table_first() {
+        // usWeightClass 700 on a face whose fsSelection bold bit is unset,
+        // whose descriptor claims /FontWeight 400 and whose name says
+        // nothing: the embedded table wins, and it does not make the font
+        // bold on its own.
+        let (doc, font_dict) = embedded_font(
+            "ABCDEF+OpaqueFace",
+            sfnt_with_style_and_weight(0, Some((0, 700))),
+            dictionary! { "FontWeight" => 400 },
+        );
+        assert_eq!(
+            font_style(&doc, &font_dict, &mut FontStyleCache::new()),
+            FontStyle {
+                italic: false,
+                bold: false,
+                bold_source: None,
+                weight: Some(700),
+                fixed_pitch: None,
+            }
+        );
+    }
+
+    #[test]
+    fn weight_class_falls_back_to_the_descriptor_then_the_name() {
+        // No OS/2 table: the descriptor's /FontWeight decides ...
+        let (doc, font_dict) = embedded_font(
+            "ABCDEF+Face-Bold",
+            sfnt_with_style_and_weight(0, None),
+            dictionary! { "FontWeight" => 300 },
+        );
+        assert_eq!(
+            font_style(&doc, &font_dict, &mut FontStyleCache::new()).weight,
+            Some(300)
+        );
+        // ... and without one the weight word of the BaseFont name does.
+        let (doc, font_dict) = embedded_font(
+            "ABCDEF+Face-Bold",
+            sfnt_with_style_and_weight(0, None),
+            dictionary! {},
+        );
+        assert_eq!(
+            font_style(&doc, &font_dict, &mut FontStyleCache::new()).weight,
+            Some(700)
+        );
+        // An OS/2 table that leaves usWeightClass at 0 says nothing.
+        let (doc, font_dict) = embedded_font(
+            "ABCDEF+Face-Md",
+            sfnt_with_style_and_weight(0, Some((0, 0))),
+            dictionary! {},
+        );
+        assert_eq!(
+            font_style(&doc, &font_dict, &mut FontStyleCache::new()).weight,
+            Some(500)
+        );
+    }
+
+    #[test]
+    fn descriptor_font_weight_is_clamped_to_the_scale() {
+        for (value, expected) in [
+            (lopdf::Object::Integer(700), Some(700)),
+            (lopdf::Object::Real(500.0), Some(500)),
+            (lopdf::Object::Integer(1000), Some(900)),
+            (lopdf::Object::Integer(0), None),
+            (lopdf::Object::Integer(-1), None),
+            (lopdf::Object::Name(b"Bold".to_vec()), None),
+        ] {
+            let (doc, font_dict) = doc_with_descriptor(dictionary! {
+                "Type" => "FontDescriptor",
+                "FontName" => "Tc1",
+                "Flags" => 32,
+                "FontWeight" => value.clone(),
+            });
+            assert_eq!(
+                font_style(&doc, &font_dict, &mut FontStyleCache::new()).weight,
+                expected,
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn indirect_font_weight_is_resolved() {
+        let mut doc = Document::with_version("1.4");
+        let weight_id = doc.add_object(lopdf::Object::Integer(600));
+        let desc_id = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "Tc1",
+            "Flags" => 32,
+            "ItalicAngle" => 0,
+            "FontWeight" => weight_id,
+        });
+        let font_dict = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "TrueType",
+            "BaseFont" => "Tc1",
+            "FontDescriptor" => desc_id,
+        };
+        assert_eq!(
+            font_style(&doc, &font_dict, &mut FontStyleCache::new()).weight,
+            Some(600)
+        );
+    }
+
+    #[test]
+    fn type3_fonts_carry_no_weight_class() {
+        // A Type3 font's glyph procedures draw whatever they like: neither a
+        // weight word in its name nor a /FontWeight in its descriptor says
+        // how heavy that ink is, while its style flags stay as they were.
+        let mut doc = Document::with_version("1.4");
+        let desc_id = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "Glyphs-Bold",
+            "Flags" => 4 | (1 << 18),
+            "ItalicAngle" => 0,
+            "FontWeight" => 700,
+        });
+        let font_dict = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type3",
+            "BaseFont" => "Glyphs-Bold",
+            "FontDescriptor" => desc_id,
+        };
+        assert_eq!(
+            font_style(&doc, &font_dict, &mut FontStyleCache::new()),
+            FontStyle {
+                italic: false,
+                bold: true,
+                bold_source: Some(BoldSource::FontFlags),
+                weight: None,
+                fixed_pitch: None,
+            }
+        );
+        // The same holds for a font dictionary without a subtype at all.
+        let font_dict = dictionary! { "Type" => "Font", "BaseFont" => "Anything-Bold" };
+        assert_eq!(
+            font_style(&doc, &font_dict, &mut FontStyleCache::new()).weight,
+            None
+        );
+    }
+
+    #[test]
+    fn name_weight_needs_no_descriptor() {
+        let doc = Document::with_version("1.4");
+        let font_dict = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica-Light",
+        };
+        assert_eq!(
+            font_style(&doc, &font_dict, &mut FontStyleCache::new()),
+            FontStyle {
+                italic: false,
+                bold: false,
+                bold_source: None,
+                weight: Some(300),
+                fixed_pitch: None,
+            }
+        );
+    }
+
+    #[test]
+    fn type0_descendant_descriptor_is_resolved() {
+        let mut doc = Document::with_version("1.4");
+        let desc_id = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "ABCDEF+F1",
+            "ItalicAngle" => -15,
+        });
+        let cid_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "CIDFontType2",
+            "FontDescriptor" => desc_id,
+        });
+        let font_dict = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type0",
+            "BaseFont" => "ABCDEF+F1",
+            "DescendantFonts" => vec![lopdf::Object::Reference(cid_id)],
+        };
+        assert_eq!(
+            font_style(&doc, &font_dict, &mut FontStyleCache::new()).flags(),
+            (true, false)
+        );
+    }
+
+    /// Bare CFF: header + Name INDEX only — enough for `cff_font_name`.
+    fn bare_cff_with_name(name: &str) -> Vec<u8> {
+        let mut data = vec![1, 0, 4, 1]; // major, minor, hdrSize, offSize
+        data.extend_from_slice(&1u16.to_be_bytes()); // Name INDEX count
+        data.push(1); // offSize
+        data.push(1); // offset of first name
+        data.push(1 + name.len() as u8); // offset past last name
+        data.extend_from_slice(name.as_bytes());
+        data
+    }
+
+    #[test]
+    fn bare_cff_name_weight_outranks_the_descriptor() {
+        // A Type1C program's own PostScript name carries the style
+        // abbreviation; the descriptor's /FontWeight and the opaque
+        // BaseFont say nothing useful.
+        let mut doc = Document::with_version("1.4");
+        let ff_id = doc.add_object(lopdf::Object::Stream(lopdf::Stream::new(
+            dictionary! {},
+            bare_cff_with_name("ABCDEF+Face-Md"),
+        )));
+        let desc_id = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "ABCDEF+Face-Md",
+            "ItalicAngle" => 0,
+            "Flags" => 32,
+            "FontWeight" => 400,
+            "FontFile3" => ff_id,
+        });
+        let font_dict = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Tc1",
+            "FontDescriptor" => desc_id,
+        };
+        assert_eq!(
+            font_style(&doc, &font_dict, &mut FontStyleCache::new()),
+            FontStyle {
+                italic: false,
+                bold: false,
+                bold_source: None,
+                weight: Some(500),
+                fixed_pitch: None,
+            }
+        );
+    }
+
+    #[test]
+    fn embedded_font_style_is_cached_by_font_file_object() {
+        use lopdf::{Object, Stream};
+
+        let mut doc = Document::with_version("1.4");
+        let ff_id = doc.add_object(Object::Stream(Stream::new(
+            dictionary! {},
+            bare_cff_with_name("ABCDEF+Test-BoldItalic"),
+        )));
+        let desc_id = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "ABCDEF+Test-BoldItalic",
+            "ItalicAngle" => 0,
+            "Flags" => 32,
+            "FontFile3" => ff_id,
+        });
+        let font_dict = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Tc1",
+            "FontDescriptor" => desc_id,
+        };
+
+        let mut cache = FontStyleCache::new();
+        assert_eq!(
+            font_style(&doc, &font_dict, &mut cache).flags(),
+            (true, true)
+        );
+        assert_eq!(cache.by_font_file.len(), 1);
+
+        // Replace the font program with garbage: a repeat call must serve
+        // the memo instead of re-reading the stream — repeated per-page
+        // decompression is exactly what the cache exists to avoid.
+        doc.objects.insert(
+            ff_id,
+            Object::Stream(Stream::new(dictionary! {}, vec![0u8; 4])),
+        );
+        assert_eq!(
+            font_style(&doc, &font_dict, &mut cache).flags(),
+            (true, true)
+        );
+        // A cold cache parses the (now garbage) stream, proving the warm
+        // call above answered from the memo.
+        assert_eq!(
+            font_style(&doc, &font_dict, &mut FontStyleCache::new()).flags(),
+            (false, false)
+        );
     }
 
     #[test]
@@ -4495,13 +5479,13 @@ mod tests {
         let obj = Object::String(bytes, lopdf::StringFormat::Hexadecimal);
 
         let font_cmaps = FontCMaps::default();
-        let mut font_tounicode_refs: HashMap<String, u32> = HashMap::new();
+        let mut font_tounicode_refs: HashMap<String, u32> = HashMap::default();
         font_tounicode_refs.insert("F0".to_string(), 999);
-        let inline_cmaps = HashMap::new();
-        let font_encodings: PageFontEncodings = HashMap::new();
-        let encoding_cache: HashMap<String, Encoding<'_>> = HashMap::new();
+        let inline_cmaps = HashMap::default();
+        let font_encodings: PageFontEncodings = HashMap::default();
+        let encoding_cache: HashMap<String, Encoding<'_>> = HashMap::default();
         let mut decisions = CMapDecisionCache::new();
-        let mut font_widths: PageFontWidths = HashMap::new();
+        let mut font_widths: PageFontWidths = HashMap::default();
         font_widths.insert("F0".to_string(), make_font_info(&[], 1000, true));
 
         let result = extract_text_from_operand(
@@ -4527,6 +5511,311 @@ mod tests {
             text.contains('\u{FFFD}'),
             "CID font with unparseable CMap should emit U+FFFD so detect_encoding_issues fires: {text:?}"
         );
+    }
+
+    /// A page whose only font is the symbolic TrueType `F1` with the given
+    /// ToUnicode `bfchar` lines, embedding `program` (in a stream declaring
+    /// `program_filter` when given, the bytes left as they are) and
+    /// declaring `encoding` when given (as an indirect object with
+    /// `indirect_encoding`) — the way a subsetter writes a font whose
+    /// codes are its glyph indices. Returns the document, the ToUnicode
+    /// object number and the page.
+    fn simple_font_doc(
+        bfchar: &str,
+        program: Option<Vec<u8>>,
+        program_filter: Option<&[u8]>,
+        encoding: Option<Object>,
+        indirect_encoding: bool,
+    ) -> (Document, u32, lopdf::ObjectId) {
+        use lopdf::Stream;
+        let mut doc = Document::with_version("1.4");
+        let cmap = format!(
+            "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
+             1 begincodespacerange\n<00> <FF>\nendcodespacerange\n\
+             12 beginbfchar\n{bfchar}\nendbfchar\nendcmap\n\
+             CMapName currentdict /CMap defineresource pop\nend\nend"
+        );
+        let tounicode_id = doc.add_object(Stream::new(dictionary! {}, cmap.into_bytes()));
+        let mut descriptor = dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "ABCDEF+Subset",
+            "Flags" => 4,
+            "FontBBox" => vec![0.into(), 0.into(), 600.into(), 700.into()],
+            "ItalicAngle" => 0,
+            "Ascent" => 700,
+            "Descent" => 0,
+            "CapHeight" => 700,
+            "StemV" => 80,
+        };
+        if let Some(program) = program {
+            let mut stream =
+                Stream::new(dictionary! { "Length1" => program.len() as i64 }, program);
+            if let Some(filter) = program_filter {
+                stream.dict.set("Filter", Object::Name(filter.to_vec()));
+            }
+            let font_file = doc.add_object(stream);
+            descriptor.set("FontFile2", font_file);
+        }
+        let descriptor_id = doc.add_object(descriptor);
+        let mut font = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "TrueType",
+            "BaseFont" => "ABCDEF+Subset",
+            "FirstChar" => 0x21,
+            "LastChar" => 0x2C,
+            "Widths" => vec![Object::Integer(600); 12],
+            "FontDescriptor" => descriptor_id,
+            "ToUnicode" => tounicode_id,
+        };
+        if let Some(encoding) = encoding {
+            let encoding = if indirect_encoding {
+                Object::Reference(doc.add_object(encoding))
+            } else {
+                encoding
+            };
+            font.set("Encoding", encoding);
+        }
+        let font_id = doc.add_object(font);
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => Object::Reference(font_id) },
+            },
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages_id = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Count" => Object::Integer(1),
+            "Kids" => vec![Object::Reference(page_id)],
+        });
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+        (doc, tounicode_id.0, page_id)
+    }
+
+    /// A page with the simple fonts `F1` and `F2`, TrueType without a
+    /// program, sharing one ToUnicode stream of the given `bfchar` lines and
+    /// each declaring its own encoding from `encodings`. Returns the
+    /// document, the ToUnicode object number and the page.
+    fn simple_fonts_sharing_a_tounicode_doc(
+        bfchar: &str,
+        encodings: [Object; 2],
+    ) -> (Document, u32, lopdf::ObjectId) {
+        use lopdf::Stream;
+        let mut doc = Document::with_version("1.4");
+        let cmap = format!(
+            "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
+             1 begincodespacerange\n<00> <FF>\nendcodespacerange\n\
+             12 beginbfchar\n{bfchar}\nendbfchar\nendcmap\n\
+             CMapName currentdict /CMap defineresource pop\nend\nend"
+        );
+        let tounicode_id = doc.add_object(Stream::new(dictionary! {}, cmap.into_bytes()));
+        let mut resources = dictionary! {};
+        for (name, encoding) in ["F1", "F2"].into_iter().zip(encodings) {
+            let descriptor_id = doc.add_object(dictionary! {
+                "Type" => "FontDescriptor",
+                "FontName" => "ABCDEF+Subset",
+                "Flags" => 4,
+                "FontBBox" => vec![0.into(), 0.into(), 600.into(), 700.into()],
+                "ItalicAngle" => 0,
+                "Ascent" => 700,
+                "Descent" => 0,
+                "CapHeight" => 700,
+                "StemV" => 80,
+            });
+            let font_id = doc.add_object(dictionary! {
+                "Type" => "Font",
+                "Subtype" => "TrueType",
+                "BaseFont" => "ABCDEF+Subset",
+                "FirstChar" => 0x21,
+                "LastChar" => 0x2C,
+                "Widths" => vec![Object::Integer(600); 12],
+                "FontDescriptor" => descriptor_id,
+                "ToUnicode" => tounicode_id,
+                "Encoding" => encoding,
+            });
+            resources.set(name, Object::Reference(font_id));
+        }
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Resources" => dictionary! { "Font" => resources },
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages_id = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Count" => Object::Integer(1),
+            "Kids" => vec![Object::Reference(page_id)],
+        });
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+        (doc, tounicode_id.0, page_id)
+    }
+
+    /// A page whose only font is the Type0 `F1` under Identity-H (declared
+    /// as an indirect name object with `indirect_encoding`) with the given
+    /// ToUnicode `bfchar` lines, whose CIDFontType2 descendant embeds
+    /// `program` (in a stream declaring `program_filter` when given, the
+    /// bytes left as they are) and maps CIDs to glyphs through `cid_to_gid`
+    /// as a CIDToGIDMap stream, or one to one without it. Returns the
+    /// document, the ToUnicode object number and the page.
+    fn cid_font_doc(
+        bfchar: &str,
+        program: Vec<u8>,
+        program_filter: Option<&[u8]>,
+        indirect_encoding: bool,
+        cid_to_gid: Option<&[u16]>,
+    ) -> (Document, u32, lopdf::ObjectId) {
+        use lopdf::Stream;
+        let mut doc = Document::with_version("1.5");
+        let cmap = format!(
+            "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
+             /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
+             /CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n\
+             1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+             4 beginbfchar\n{bfchar}\nendbfchar\nendcmap\n\
+             CMapName currentdict /CMap defineresource pop\nend\nend"
+        );
+        let tounicode_id = doc.add_object(Stream::new(dictionary! {}, cmap.into_bytes()));
+        let mut stream = Stream::new(dictionary! { "Length1" => program.len() as i64 }, program);
+        if let Some(filter) = program_filter {
+            stream.dict.set("Filter", Object::Name(filter.to_vec()));
+        }
+        let font_file = doc.add_object(stream);
+        let descriptor_id = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "ABCDEF+Subset",
+            "Flags" => 4,
+            "FontBBox" => vec![0.into(), 0.into(), 600.into(), 700.into()],
+            "ItalicAngle" => 0,
+            "Ascent" => 700,
+            "Descent" => 0,
+            "CapHeight" => 700,
+            "StemV" => 80,
+            "FontFile2" => font_file,
+        });
+        let cid_to_gid_map = match cid_to_gid {
+            Some(map) => {
+                let bytes: Vec<u8> = map.iter().flat_map(|gid| gid.to_be_bytes()).collect();
+                Object::Reference(doc.add_object(Stream::new(dictionary! {}, bytes)))
+            }
+            None => Object::Name(b"Identity".to_vec()),
+        };
+        let cid_font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "CIDFontType2",
+            "BaseFont" => "ABCDEF+Subset",
+            "CIDSystemInfo" => dictionary! {
+                "Registry" => Object::string_literal("Adobe"),
+                "Ordering" => Object::string_literal("Identity"),
+                "Supplement" => 0,
+            },
+            "FontDescriptor" => descriptor_id,
+            "DW" => 600,
+            "CIDToGIDMap" => cid_to_gid_map,
+        });
+        let encoding = Object::Name(b"Identity-H".to_vec());
+        let encoding = if indirect_encoding {
+            Object::Reference(doc.add_object(encoding))
+        } else {
+            encoding
+        };
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type0",
+            "BaseFont" => "ABCDEF+Subset",
+            "Encoding" => encoding,
+            "DescendantFonts" => vec![cid_font_id.into()],
+            "ToUnicode" => tounicode_id,
+        });
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => Object::Reference(font_id) },
+            },
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages_id = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Count" => Object::Integer(1),
+            "Kids" => vec![Object::Reference(page_id)],
+        });
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+        (doc, tounicode_id.0, page_id)
+    }
+
+    /// `bytes` shown through the font of [`simple_font_doc`], with the
+    /// encoding cache the page would hold for it.
+    fn decode_simple_font_string(
+        bfchar: &str,
+        program: Option<Vec<u8>>,
+        encoding: Option<Object>,
+        bytes: &[u8],
+    ) -> String {
+        let (doc, tounicode_obj, page_id) = simple_font_doc(bfchar, program, None, encoding, false);
+        decode_page_font_string(&doc, tounicode_obj, page_id, false, bytes)
+    }
+
+    /// `bytes` shown through `F1`, the one font of `page_id`, whose
+    /// ToUnicode CMap is the object `tounicode_obj`, with the encoding
+    /// cache the page would hold for it; `is_cid` as the page's width
+    /// table reports the font.
+    fn decode_page_font_string(
+        doc: &Document,
+        tounicode_obj: u32,
+        page_id: lopdf::ObjectId,
+        is_cid: bool,
+        bytes: &[u8],
+    ) -> String {
+        decode_page_font_string_as(doc, "F1", tounicode_obj, page_id, is_cid, bytes)
+    }
+
+    /// [`decode_page_font_string`] through `font`, one of the fonts of
+    /// `page_id`, all of which are read for their encodings.
+    fn decode_page_font_string_as(
+        doc: &Document,
+        font: &str,
+        tounicode_obj: u32,
+        page_id: lopdf::ObjectId,
+        is_cid: bool,
+        bytes: &[u8],
+    ) -> String {
+        let cmaps = FontCMaps::from_doc(doc);
+        let fonts = doc.get_page_fonts(page_id).unwrap();
+        let (font_encodings, _) =
+            build_font_encodings(doc, &fonts, &cmaps, &mut FontStyleCache::new());
+        let mut encoding_cache: HashMap<String, Encoding<'_>> = HashMap::default();
+        if let Ok(encoding) = fonts[font.as_bytes()].get_font_encoding(doc) {
+            encoding_cache.insert(font.to_string(), encoding);
+        }
+        let mut font_tounicode_refs: HashMap<String, u32> = HashMap::default();
+        font_tounicode_refs.insert(font.to_string(), tounicode_obj);
+        let mut font_widths: PageFontWidths = HashMap::default();
+        font_widths.insert(font.to_string(), make_font_info(&[], 1000, is_cid));
+        let (text, _) = extract_text_from_operand(
+            &Object::String(bytes.to_vec(), lopdf::StringFormat::Hexadecimal),
+            font,
+            Some("ABCDEF+Subset"),
+            &cmaps,
+            &font_tounicode_refs,
+            &HashMap::default(),
+            &font_encodings,
+            &encoding_cache,
+            &mut CMapDecisionCache::new(),
+            &font_widths,
+            &build_font_kinds(&fonts),
+        )
+        .expect("text decoded");
+        text
     }
 
     /// An odd-length string through a Type0 font is read byte by byte
@@ -4558,19 +5847,19 @@ mod tests {
                 decisions.consider(0, "", &sample, 240);
                 assert_eq!(decisions.get_choice(0), Some(CMapChoice::Remapped));
             }
-            let mut inline_cmaps = HashMap::new();
+            let mut inline_cmaps = HashMap::default();
             inline_cmaps.insert("F1".to_string(), entry);
-            let mut font_widths: PageFontWidths = HashMap::new();
+            let mut font_widths: PageFontWidths = HashMap::default();
             font_widths.insert("F1".to_string(), make_font_info(&[], 1000, true));
             let (text, _) = extract_text_from_operand(
                 &Object::String(vec![1, 2, 3, 4, 4], lopdf::StringFormat::Hexadecimal),
                 "F1",
                 Some("ABCDEF+Subset"),
                 &FontCMaps::default(),
-                &HashMap::new(),
+                &HashMap::default(),
                 &inline_cmaps,
-                &HashMap::new(),
-                &HashMap::new(),
+                &HashMap::default(),
+                &HashMap::default(),
                 &mut decisions,
                 &font_widths,
                 &font_kinds("F1", true),
@@ -4647,6 +5936,61 @@ mod tests {
         );
     }
 
+    /// Give the CIDFont of a [`cid_font_doc`] document a `/W` array of
+    /// `widths` starting at CID `first`.
+    fn set_cid_font_widths(doc: &mut Document, first: i64, widths: &[i64]) {
+        let widths: Vec<Object> = widths.iter().map(|&w| w.into()).collect();
+        for object in doc.objects.values_mut() {
+            if let Object::Dictionary(dict) = object {
+                if dict.get(b"Subtype").ok().and_then(|o| o.as_name().ok())
+                    == Some(&b"CIDFontType2"[..])
+                {
+                    dict.set("W", vec![first.into(), Object::Array(widths.clone())]);
+                }
+            }
+        }
+    }
+
+    /// A ToUnicode CMap whose keys a subsetter may have renumbered gets a
+    /// sequential remap beside it, and the font's strings decide between the
+    /// two readings by their text, the original first. Both are repaired,
+    /// from the same sources: the original's control destination reads by
+    /// the program's glyph name where the original is the reading kept.
+    #[test]
+    fn a_control_destination_is_repaired_in_the_original_cmap_beside_its_remap() {
+        // The twelve entries of `LIGATURE_INDEX_BFCHAR`, keyed by two-byte
+        // glyph indices 0x21..=0x2C; the program names glyph 0x23 `f_f`.
+        let bfchar = LIGATURE_INDEX_BFCHAR.replace("<2", "<002");
+        let mut names = vec![None; 0x2D];
+        names[0x23] = Some("f_f");
+        let (mut doc, tounicode_obj, page_id) =
+            cid_font_doc(&bfchar, sfnt_with_glyph_names(&names), None, false, None);
+        // Widths for CIDs 0..=12 only: the CMap's keys lie past them, as a
+        // CMap written before the subsetter renumbered the glyphs would.
+        // Glyph 3 has no advance, so its lack of an outline makes no blank.
+        let mut widths = [600; 13];
+        widths[3] = 0;
+        set_cid_font_widths(&mut doc, 0, &widths);
+        let cmaps = FontCMaps::from_doc(&doc);
+        let entry = cmaps.get_by_obj(tounicode_obj).expect("the font's CMaps");
+        let remapped = entry.remapped.as_ref().expect("the sequential remap");
+        assert_eq!(entry.primary.lookup(0x23).as_deref(), Some("ff"));
+        // Under the remap the ligature is glyph 3, which the program neither
+        // names nor advances: its control destination stays.
+        assert_eq!(remapped.lookup(1).as_deref(), Some("c"));
+        assert_eq!(remapped.lookup_code(3), CodeMapping::ControlDestination);
+        assert_eq!(
+            decode_page_font_string(
+                &doc,
+                tounicode_obj,
+                page_id,
+                true,
+                &[0, 0x21, 0, 0x22, 0, 0x23, 0, 0x24, 0, 0x24]
+            ),
+            "coffee"
+        );
+    }
+
     /// A control-destination code the `/Differences` name by a name that
     /// reads as nothing is that glyph and no other, and is marked before
     /// the font's own reading of the raw code — the fallback an entry built
@@ -4664,7 +6008,7 @@ mod tests {
             cmap
         };
         let decode = |named_codes: &[u8]| -> String {
-            let mut inline_cmaps = HashMap::new();
+            let mut inline_cmaps = HashMap::default();
             inline_cmaps.insert(
                 "F1".to_string(),
                 CMapEntry {
@@ -4673,7 +6017,7 @@ mod tests {
                     fallback: Some(one_byte(&[(0x23, "x")])),
                 },
             );
-            let mut font_encodings: PageFontEncodings = HashMap::new();
+            let mut font_encodings: PageFontEncodings = HashMap::default();
             font_encodings.insert(
                 "F1".to_string(),
                 FontEncoding {
@@ -4686,7 +6030,7 @@ mod tests {
                     sequences: Default::default(),
                 },
             );
-            let mut font_widths: PageFontWidths = HashMap::new();
+            let mut font_widths: PageFontWidths = HashMap::default();
             font_widths.insert("F1".to_string(), make_font_info(&[], 1000, false));
             let (text, _) = extract_text_from_operand(
                 &Object::String(
@@ -4696,10 +6040,10 @@ mod tests {
                 "F1",
                 Some("ABCDEF+Subset"),
                 &FontCMaps::default(),
-                &HashMap::new(),
+                &HashMap::default(),
                 &inline_cmaps,
                 &font_encodings,
-                &HashMap::new(),
+                &HashMap::default(),
                 &mut CMapDecisionCache::new(),
                 &font_widths,
                 &font_kinds("F1", false),
@@ -4711,8 +6055,255 @@ mod tests {
         assert_eq!(decode(&[0x22]), "coxee");
     }
 
+    /// A sparse ToUnicode CMap — fewer than ten entries — yields the primary
+    /// role to the program's own reading and stays as the alternative: the
+    /// repair of its control destination reaches it there, and the text
+    /// reads the ligature by its glyph name, not as the marker.
+    #[test]
+    fn a_sparse_cmaps_control_destination_is_repaired_where_the_cmap_ends_up() {
+        let mut names = vec![None; 5];
+        names[3] = Some("f_f");
+        let (doc, tounicode_obj, page_id) = cid_font_doc(
+            "<0001> <0063>\n<0002> <006F>\n<0003> <0003>\n<0004> <0065>",
+            sfnt_with_glyph_names(&names),
+            None,
+            false,
+            None,
+        );
+        let cmaps = FontCMaps::from_doc(&doc);
+        let entry = cmaps.get_by_obj(tounicode_obj).expect("the font's CMaps");
+        // The program's reading took the primary role: it knows the
+        // ligature and nothing else.
+        assert_eq!(entry.primary.lookup(3).as_deref(), Some("ff"));
+        assert_eq!(entry.primary.lookup_code(1), CodeMapping::Unmapped);
+        // The CMap is the alternative, and was repaired there: the
+        // ligature reads by its name, the other codes as written.
+        let alternative = entry
+            .remapped
+            .as_ref()
+            .expect("the CMap kept as the alternative");
+        assert_eq!(alternative.lookup(3).as_deref(), Some("ff"));
+        assert_eq!(alternative.lookup(1).as_deref(), Some("c"));
+        assert!(alternative.control_destination_codes().is_empty());
+        assert!(entry.fallback.is_none());
+        assert_eq!(
+            decode_page_font_string(
+                &doc,
+                tounicode_obj,
+                page_id,
+                true,
+                &[0, 1, 0, 2, 0, 3, 0, 4, 0, 4]
+            ),
+            "coffee"
+        );
+    }
+
+    /// Codes 0x21..=0x2C are glyph indices; the ligature at 0x23 is mapped
+    /// to its own index, `<0003>`, in place of a character. The CMap lists
+    /// eight more codes than the strings below show, as a subset's CMap
+    /// lists every glyph it kept.
+    const LIGATURE_INDEX_BFCHAR: &str = "<21> <0063>\n<22> <006F>\n<23> <0003>\n<24> <0065>\n\
+         <25> <0074>\n<26> <0061>\n<27> <0062>\n<28> <006C>\n<29> <0073>\n<2A> <0075>\n\
+         <2B> <006E>\n<2C> <0064>";
     /// "coffee" through [`LIGATURE_INDEX_BFCHAR`].
     const LIGATURE_INDEX_BYTES: [u8; 5] = [0x21, 0x22, 0x23, 0x24, 0x24];
+
+    #[test]
+    fn a_control_destination_code_reads_as_the_marker_not_the_byte() {
+        // With no program to read the glyph, the code is marked: neither
+        // dropped nor guessed to be '#' from its byte value.
+        assert_eq!(
+            decode_simple_font_string(LIGATURE_INDEX_BFCHAR, None, None, &LIGATURE_INDEX_BYTES),
+            "co\u{FFFD}ee"
+        );
+        // A program that does not name the glyph reads nothing either.
+        assert_eq!(
+            decode_simple_font_string(
+                LIGATURE_INDEX_BFCHAR,
+                Some(sfnt_with_glyph_names(&[None; 0x25])),
+                None,
+                &LIGATURE_INDEX_BYTES
+            ),
+            "co\u{FFFD}ee"
+        );
+    }
+
+    #[test]
+    fn a_control_destination_code_reads_through_the_programs_glyph_name() {
+        let mut names = vec![None; 0x25];
+        names[0x21] = Some("x"); // the CMap keeps its say where it has one
+        names[0x23] = Some("f_f");
+        assert_eq!(
+            decode_simple_font_string(
+                LIGATURE_INDEX_BFCHAR,
+                Some(sfnt_with_glyph_names(&names)),
+                None,
+                &LIGATURE_INDEX_BYTES
+            ),
+            "coffee"
+        );
+    }
+
+    /// The program stream of `doc` (the one with a `Length1`), as the
+    /// decoder reads it.
+    fn program_stream_content(doc: &Document) -> lopdf::Result<Vec<u8>> {
+        doc.objects
+            .values()
+            .find_map(|object| {
+                let stream = object.as_stream().ok()?;
+                stream.dict.get(b"Length1").ok()?;
+                Some(stream)
+            })
+            .expect("the program stream")
+            .decompressed_content()
+    }
+
+    /// The program of a stream that does not decompress — one under no
+    /// filter, one under a filter the decoder cannot apply, one declaring a
+    /// filter over bytes that are in fact plain, which the decoder turns
+    /// into nothing — is read as the stream holds it, for the fallback and
+    /// the repair alike: the ligature reads by its glyph name every time,
+    /// in a simple font and through a Type0 font's descendant.
+    #[test]
+    fn a_program_in_a_stream_that_does_not_decompress_is_read_as_it_is() {
+        let mut names = vec![None; 0x25];
+        names[0x23] = Some("f_f");
+        let program = sfnt_with_glyph_names(&names);
+        // No filter at all.
+        let (doc, tounicode_obj, page_id) = simple_font_doc(
+            LIGATURE_INDEX_BFCHAR,
+            Some(program.clone()),
+            None,
+            None,
+            false,
+        );
+        assert_eq!(
+            program_stream_content(&doc).ok().as_deref(),
+            Some(&program[..]),
+            "the unfiltered stream reads as its bytes"
+        );
+        assert_eq!(
+            decode_page_font_string(&doc, tounicode_obj, page_id, false, &LIGATURE_INDEX_BYTES),
+            "coffee"
+        );
+        // A filter the decoder cannot apply.
+        let (doc, tounicode_obj, page_id) = simple_font_doc(
+            LIGATURE_INDEX_BFCHAR,
+            Some(program.clone()),
+            Some(b"DCTDecode"),
+            None,
+            false,
+        );
+        assert!(
+            program_stream_content(&doc).is_err(),
+            "the decoder must reject the filter"
+        );
+        assert_eq!(
+            decode_page_font_string(&doc, tounicode_obj, page_id, false, &LIGATURE_INDEX_BYTES),
+            "coffee"
+        );
+        // A filter declared over plain bytes: the decoder yields nothing.
+        let (doc, tounicode_obj, page_id) = simple_font_doc(
+            LIGATURE_INDEX_BFCHAR,
+            Some(program),
+            Some(b"FlateDecode"),
+            None,
+            false,
+        );
+        assert!(
+            matches!(program_stream_content(&doc), Ok(data) if data.is_empty()),
+            "the decoder must yield nothing for plain bytes"
+        );
+        assert_eq!(
+            decode_page_font_string(&doc, tounicode_obj, page_id, false, &LIGATURE_INDEX_BYTES),
+            "coffee"
+        );
+        // The same through a Type0 font's descendant.
+        let mut names = vec![None; 5];
+        names[3] = Some("f_f");
+        for filter in [&b"DCTDecode"[..], &b"FlateDecode"[..]] {
+            let (doc, tounicode_obj, page_id) = cid_font_doc(
+                "<0001> <0063>\n<0002> <006F>\n<0003> <0003>\n<0004> <0065>",
+                sfnt_with_glyph_names(&names),
+                Some(filter),
+                false,
+                None,
+            );
+            assert_eq!(
+                decode_page_font_string(
+                    &doc,
+                    tounicode_obj,
+                    page_id,
+                    true,
+                    &[0, 1, 0, 2, 0, 3, 0, 4, 0, 4]
+                ),
+                "coffee",
+                "{}",
+                String::from_utf8_lossy(filter)
+            );
+        }
+    }
+
+    /// A Type0 font that declares Identity-H as an indirect name object
+    /// (`/Encoding 9 0 R`) is read through its program like one that names
+    /// the encoding in place: the ligature reads by its glyph name.
+    #[test]
+    fn a_type0_encoding_declared_by_an_indirect_name_still_yields_the_program() {
+        let mut names = vec![None; 5];
+        names[3] = Some("f_f");
+        let (doc, tounicode_obj, page_id) = cid_font_doc(
+            "<0001> <0063>\n<0002> <006F>\n<0003> <0003>\n<0004> <0065>",
+            sfnt_with_glyph_names(&names),
+            None,
+            true,
+            None,
+        );
+        assert_eq!(
+            decode_page_font_string(
+                &doc,
+                tounicode_obj,
+                page_id,
+                true,
+                &[0, 1, 0, 2, 0, 3, 0, 4, 0, 4]
+            ),
+            "coffee"
+        );
+    }
+
+    /// A CID the CIDToGIDMap has no entry for — past the map's end — has
+    /// no glyph, so no blank glyph either: its control destination stays
+    /// marked, where the same CID mapped to a blank glyph reads as the
+    /// space that glyph paints. The program here names nothing and outlines
+    /// nothing, so every glyph it does have is blank.
+    #[test]
+    fn a_cid_past_the_cid_to_gid_map_has_no_blank_glyph_to_read_as_a_space() {
+        let bfchar = "<0001> <0063>\n<0002> <006F>\n<0003> <0003>\n<0004> <0065>";
+        let coffee = [0, 1, 0, 2, 0, 3, 0, 4, 0, 4];
+        // Two entries: CID 3 lies past the map.
+        let (doc, tounicode_obj, page_id) = cid_font_doc(
+            bfchar,
+            sfnt_with_glyph_names(&[None; 5]),
+            None,
+            false,
+            Some(&[0, 1]),
+        );
+        assert_eq!(
+            decode_page_font_string(&doc, tounicode_obj, page_id, true, &coffee),
+            "co\u{FFFD}ee"
+        );
+        // Mapped to a blank glyph, the CID reads as a space.
+        let (doc, tounicode_obj, page_id) = cid_font_doc(
+            bfchar,
+            sfnt_with_glyph_names(&[None; 5]),
+            None,
+            false,
+            Some(&[0, 1, 2, 3, 4]),
+        );
+        assert_eq!(
+            decode_page_font_string(&doc, tounicode_obj, page_id, true, &coffee),
+            "co ee"
+        );
+    }
 
     /// A two-byte string of one letter and three control destinations reads
     /// as the letter and three markers: the markers are the CMap's own
@@ -4777,6 +6368,110 @@ mod tests {
         );
     }
 
+    /// A CID at or past the program's glyph count has no glyph, so no blank
+    /// glyph either: its control destination stays marked, where a CID of a
+    /// glyph the program has but gives no outline reads as a space.
+    #[test]
+    fn a_cid_past_the_programs_glyph_count_has_no_blank_glyph_to_read_as_a_space() {
+        // Three glyphs, none outlined: code 2 is one of them, code 3 is not.
+        let (doc, tounicode_obj, page_id) = cid_font_doc(
+            "<0001> <0063>\n<0002> <0002>\n<0003> <0003>\n<0004> <0065>",
+            sfnt_with_glyph_names(&[None; 3]),
+            None,
+            false,
+            None,
+        );
+        assert_eq!(
+            decode_page_font_string(
+                &doc,
+                tounicode_obj,
+                page_id,
+                true,
+                &[0, 1, 0, 2, 0, 3, 0, 4, 0, 4]
+            ),
+            "c \u{FFFD}ee"
+        );
+    }
+
+    /// A program without an outline table — a bitmap-only face, or one
+    /// whose outlines do not parse — has no outline to read for any glyph,
+    /// and tells no blank: a control destination of such a font stays
+    /// marked, where the same program with an outline table of empty glyphs
+    /// reads it as a space.
+    #[test]
+    fn a_program_without_an_outline_table_tells_no_blank_glyph() {
+        let bfchar = "<0001> <0063>\n<0002> <006F>\n<0003> <0003>\n<0004> <0065>";
+        let coffee = [0, 1, 0, 2, 0, 3, 0, 4, 0, 4];
+        let decode = |outlines: bool| {
+            let (doc, tounicode_obj, page_id) = cid_font_doc(
+                bfchar,
+                sfnt_with_glyph_names_and_outlines(&[None; 5], outlines),
+                None,
+                false,
+                None,
+            );
+            decode_page_font_string(&doc, tounicode_obj, page_id, true, &coffee)
+        };
+        assert_eq!(decode(false), "co\u{FFFD}ee");
+        assert_eq!(decode(true), "co ee");
+    }
+
+    /// A program that outlines nothing at all, with more than two codes of
+    /// glyphs under repair, is an invisible text layer's — as for a simple
+    /// font — and tells no blank: its control destinations stay marked,
+    /// where up to two such codes still read as the space of a subset
+    /// written for a space painted on its own.
+    #[test]
+    fn a_program_outlining_nothing_tells_no_blank_for_an_invisible_layer() {
+        // Five glyphs, none outlined; three control destinations at CIDs
+        // 2, 3 and 4, each with a glyph and an advance.
+        let (doc, tounicode_obj, page_id) = cid_font_doc(
+            "<0001> <0063>\n<0002> <0002>\n<0003> <0003>\n<0004> <0004>",
+            sfnt_with_glyph_names(&[None; 5]),
+            None,
+            false,
+            None,
+        );
+        assert_eq!(
+            decode_page_font_string(
+                &doc,
+                tounicode_obj,
+                page_id,
+                true,
+                &[0, 1, 0, 2, 0, 3, 0, 4]
+            ),
+            "c\u{FFFD}\u{FFFD}\u{FFFD}"
+        );
+    }
+
+    /// The invisible-layer guard counts only codes with a glyph within the
+    /// program's glyph count: an Identity map sends every CID to itself,
+    /// and CIDs past the count have no glyph — they keep their markers and
+    /// do not make a three-glyph program an invisible layer, so its one
+    /// genuine blank still reads as a space.
+    #[test]
+    fn the_invisible_layer_guard_counts_only_cids_with_a_glyph() {
+        // Three glyphs, none outlined; control destinations at CID 2 (a
+        // blank glyph with an advance) and at CIDs 5 and 6 (no glyph).
+        let (doc, tounicode_obj, page_id) = cid_font_doc(
+            "<0001> <0063>\n<0002> <0002>\n<0005> <0005>\n<0006> <0006>",
+            sfnt_with_glyph_names(&[None; 3]),
+            None,
+            false,
+            None,
+        );
+        assert_eq!(
+            decode_page_font_string(
+                &doc,
+                tounicode_obj,
+                page_id,
+                true,
+                &[0, 1, 0, 2, 0, 5, 0, 6]
+            ),
+            "c \u{FFFD}\u{FFFD}"
+        );
+    }
+
     /// An odd-length string through a Type0 font none of whose bytes any
     /// CMap reads: its bytes are counted once, as codes the CMap did not
     /// cover, though the two-byte reading is tried over them afterwards.
@@ -4804,6 +6499,233 @@ mod tests {
     }
 
     #[test]
+    fn a_control_destination_code_reads_through_its_differences_name() {
+        let encoding = dictionary! {
+            "Type" => "Encoding",
+            "Differences" => vec![0x23.into(), Object::Name(b"f_f".to_vec())],
+        };
+        assert_eq!(
+            decode_simple_font_string(
+                LIGATURE_INDEX_BFCHAR,
+                None,
+                Some(Object::Dictionary(encoding)),
+                &LIGATURE_INDEX_BYTES
+            ),
+            "coffee"
+        );
+    }
+
+    #[test]
+    fn a_control_destination_code_with_an_unreadable_differences_name_reads_as_the_marker() {
+        // A code the Differences name by a name that cannot be read reads
+        // as nothing — but one whose ToUnicode entry is a control
+        // destination is a loss the page must report, and is marked. (A
+        // Differences naming only codes it cannot read is set aside as a
+        // whole, by design, and its codes read as their bytes; the readable
+        // name beside this one keeps it.)
+        let differences = |name: &[u8]| {
+            Object::Dictionary(dictionary! {
+                "Type" => "Encoding",
+                "Differences" => vec![
+                    0x22.into(),
+                    Object::Name(b"o".to_vec()),
+                    Object::Name(name.to_vec()),
+                ],
+            })
+        };
+        assert_eq!(
+            decode_simple_font_string(
+                LIGATURE_INDEX_BFCHAR,
+                None,
+                Some(differences(b"f_zzz")),
+                &LIGATURE_INDEX_BYTES
+            ),
+            "co\u{FFFD}ee"
+        );
+        // The same name on a code the CMap does not map reads as nothing,
+        // as before.
+        let unmapped = LIGATURE_INDEX_BFCHAR.replace("<23> <0003>\n", "");
+        assert_eq!(
+            decode_simple_font_string(
+                &unmapped,
+                None,
+                Some(differences(b"f_zzz")),
+                &LIGATURE_INDEX_BYTES
+            ),
+            "coee"
+        );
+    }
+
+    #[test]
+    fn a_glyph_named_by_its_own_character_reads_as_it() {
+        // As Ghostscript writes a bitmap font: every glyph named by the
+        // character at its code (`/1`, not `/one`), and a CMap of the
+        // letters alone, whose names the glyph list knows.
+        let own_name = |code: u8| Object::Name(vec![code]);
+        let encoding = |digit: Object| {
+            Object::Dictionary(dictionary! {
+                "Type" => "Encoding",
+                "BaseEncoding" => "WinAnsiEncoding",
+                "Differences" => vec![
+                    0x28.into(), own_name(b'('), own_name(b')'),
+                    0x31.into(), digit,
+                    0x65.into(), own_name(b'e'),
+                ],
+            })
+        };
+        let read =
+            |digit| decode_simple_font_string("<65> <0065>", None, Some(encoding(digit)), b"(e1)");
+        assert_eq!(read(own_name(b'1')), "(e1)");
+        // A name that is another code's character says nothing this can read.
+        assert_eq!(read(own_name(b'2')), "(e)");
+    }
+
+    #[test]
+    fn a_control_destination_code_reads_through_an_encoding_declared_by_an_indirect_name() {
+        // `/Encoding 9 0 R`, the object being the name WinAnsiEncoding:
+        // the same reading as the name written in place.
+        let (doc, tounicode_obj, page_id) = simple_font_doc(
+            LIGATURE_INDEX_BFCHAR,
+            None,
+            None,
+            Some(Object::Name(b"WinAnsiEncoding".to_vec())),
+            true,
+        );
+        assert_eq!(
+            decode_page_font_string(&doc, tounicode_obj, page_id, false, &LIGATURE_INDEX_BYTES),
+            "co#ee"
+        );
+    }
+
+    /// A simple font with a dictionary encoding reaches a code's glyph by
+    /// its `/Differences` name, not through the program's cmap at the raw
+    /// code: for a control-destination code the Differences glyph wins
+    /// over the program's reading of the raw code, which serves only a
+    /// code the Differences leave alone.
+    #[test]
+    fn a_differences_glyph_wins_over_the_programs_reading_of_the_raw_code() {
+        // The program names glyph 0x23 `x`: read by the raw code, the
+        // ligature's code would be an x.
+        let mut names = vec![None; 0x25];
+        names[0x23] = Some("x");
+        let differences = Object::Dictionary(dictionary! {
+            "Type" => "Encoding",
+            "Differences" => vec![
+                0x22.into(),
+                Object::Name(b"o".to_vec()),
+                Object::Name(b"f_f".to_vec()),
+            ],
+        });
+        assert_eq!(
+            decode_simple_font_string(
+                LIGATURE_INDEX_BFCHAR,
+                Some(sfnt_with_glyph_names(&names)),
+                Some(differences),
+                &LIGATURE_INDEX_BYTES
+            ),
+            "coffee"
+        );
+        // Without a Differences for the code, the program's reading of the
+        // raw code is what there is.
+        assert_eq!(
+            decode_simple_font_string(
+                LIGATURE_INDEX_BFCHAR,
+                Some(sfnt_with_glyph_names(&names)),
+                None,
+                &LIGATURE_INDEX_BYTES
+            ),
+            "coxee"
+        );
+    }
+
+    /// Two simple fonts sharing one ToUnicode stream, each with its own
+    /// `/Differences` name at the ligature's code: the stream's CMap is
+    /// kept once for both, so the code stays a control destination there,
+    /// and each font reads it by its own name.
+    #[test]
+    fn fonts_sharing_a_tounicode_stream_read_a_control_destination_each_by_its_own_name() {
+        let differences = |name: &[u8]| {
+            Object::Dictionary(dictionary! {
+                "Type" => "Encoding",
+                "Differences" => vec![
+                    0x22.into(),
+                    Object::Name(b"o".to_vec()),
+                    Object::Name(name.to_vec()),
+                ],
+            })
+        };
+        let (doc, tounicode_obj, page_id) = simple_fonts_sharing_a_tounicode_doc(
+            LIGATURE_INDEX_BFCHAR,
+            [differences(b"f_f"), differences(b"f_i")],
+        );
+        let cmaps = FontCMaps::from_doc(&doc);
+        let entry = cmaps.get_by_obj(tounicode_obj).expect("the shared CMap");
+        assert_eq!(
+            entry.primary.lookup_code(0x23),
+            CodeMapping::ControlDestination
+        );
+        assert_eq!(
+            decode_page_font_string_as(
+                &doc,
+                "F1",
+                tounicode_obj,
+                page_id,
+                false,
+                &LIGATURE_INDEX_BYTES
+            ),
+            "coffee"
+        );
+        assert_eq!(
+            decode_page_font_string_as(
+                &doc,
+                "F2",
+                tounicode_obj,
+                page_id,
+                false,
+                &LIGATURE_INDEX_BYTES
+            ),
+            "cofiee"
+        );
+    }
+
+    #[test]
+    fn a_control_destination_code_reads_through_the_dictionarys_base_encoding() {
+        // `/Encoding << /BaseEncoding /WinAnsiEncoding /Differences [...] >>`
+        // with Differences that leave code 0x23 alone: the base encoding
+        // names its glyph numbersign, and the code reads as '#'.
+        let encoding = Object::Dictionary(dictionary! {
+            "Type" => "Encoding",
+            "BaseEncoding" => "WinAnsiEncoding",
+            "Differences" => vec![0x22.into(), Object::Name(b"o".to_vec())],
+        });
+        assert_eq!(
+            decode_simple_font_string(
+                LIGATURE_INDEX_BFCHAR,
+                None,
+                Some(encoding),
+                &LIGATURE_INDEX_BYTES
+            ),
+            "co#ee"
+        );
+    }
+
+    #[test]
+    fn a_control_destination_code_reads_through_the_encoding_the_font_declares() {
+        // A font that declares `/Encoding /WinAnsiEncoding` selects the
+        // glyph of code 0x23 by the name that encoding gives it, numbersign,
+        // whatever its ToUnicode entry says: the code reads as '#'.
+        assert_eq!(
+            decode_simple_font_string(
+                LIGATURE_INDEX_BFCHAR,
+                None,
+                Some(Object::Name(b"WinAnsiEncoding".to_vec())),
+                &LIGATURE_INDEX_BYTES
+            ),
+            "co#ee"
+        );
+    }
+
+    #[test]
     fn simple_font_single_byte_fallback_passes_high_bytes_through() {
         // A Type1/TrueType simple font (is_cid=false) with a `/ToUnicode`
         // reference but no usable CMap and no `/Differences` map.
@@ -4817,13 +6739,13 @@ mod tests {
         let obj = Object::String(bytes, lopdf::StringFormat::Hexadecimal);
 
         let font_cmaps = FontCMaps::default();
-        let mut font_tounicode_refs: HashMap<String, u32> = HashMap::new();
+        let mut font_tounicode_refs: HashMap<String, u32> = HashMap::default();
         font_tounicode_refs.insert("F1".to_string(), 999);
-        let inline_cmaps = HashMap::new();
-        let font_encodings: PageFontEncodings = HashMap::new();
-        let encoding_cache: HashMap<String, Encoding<'_>> = HashMap::new();
+        let inline_cmaps = HashMap::default();
+        let font_encodings: PageFontEncodings = HashMap::default();
+        let encoding_cache: HashMap<String, Encoding<'_>> = HashMap::default();
         let mut decisions = CMapDecisionCache::new();
-        let mut font_widths: PageFontWidths = HashMap::new();
+        let mut font_widths: PageFontWidths = HashMap::default();
         font_widths.insert("F1".to_string(), make_font_info(&[], 1000, false));
 
         let (text, _) = extract_text_from_operand(
@@ -4868,12 +6790,12 @@ mod tests {
         let obj = Object::String(bytes, lopdf::StringFormat::Hexadecimal);
 
         let font_cmaps = FontCMaps::default();
-        let font_tounicode_refs: HashMap<String, u32> = HashMap::new();
-        let inline_cmaps = HashMap::new();
-        let font_encodings: PageFontEncodings = HashMap::new();
-        let encoding_cache: HashMap<String, Encoding<'_>> = HashMap::new();
+        let font_tounicode_refs: HashMap<String, u32> = HashMap::default();
+        let inline_cmaps = HashMap::default();
+        let font_encodings: PageFontEncodings = HashMap::default();
+        let encoding_cache: HashMap<String, Encoding<'_>> = HashMap::default();
         let mut decisions = CMapDecisionCache::new();
-        let font_widths: PageFontWidths = HashMap::new();
+        let font_widths: PageFontWidths = HashMap::default();
 
         let (text, _) = extract_text_from_operand(
             &obj,
@@ -4921,14 +6843,164 @@ mod tests {
         ));
     }
 
+    fn gid_font_doc(bfchar: Option<&str>) -> (Document, lopdf::ObjectId) {
+        use lopdf::Stream;
+        let mut doc = Document::with_version("1.4");
+        let cmap = format!(
+            "/CIDInit /ProcSet findresource begin
+12 dict begin
+begincmap
+1 begincodespacerange
+<00> <FF>
+endcodespacerange
+1 beginbfchar
+{}
+endbfchar
+endcmap
+CMapName currentdict /CMap defineresource pop
+end
+end",
+            bfchar.unwrap_or_default()
+        );
+        let tounicode_id = doc.add_object(Object::Stream(Stream::new(
+            dictionary! {},
+            cmap.into_bytes(),
+        )));
+        let enc_id = doc.add_object(dictionary! {
+            "Type" => "Encoding",
+            "Differences" => vec![
+                1.into(),
+                Object::Name(b"gid1283".to_vec()),
+                Object::Name(b"gid1464".to_vec()),
+            ],
+        });
+        let mut font = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "TrueType",
+            "BaseFont" => "ABCDEF+OpenSymbol",
+            "Encoding" => Object::Reference(enc_id),
+        };
+        if bfchar.is_some() {
+            font.set("ToUnicode", Object::Reference(tounicode_id));
+        }
+        let font_id = doc.add_object(font);
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => Object::Reference(font_id) },
+            },
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages_id = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Count" => Object::Integer(1),
+            "Kids" => vec![Object::Reference(page_id)],
+        });
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+        (doc, page_id)
+    }
+
+    fn gid_flagged(bfchar: Option<&str>) -> bool {
+        let (doc, page_id) = gid_font_doc(bfchar);
+        let cmaps = FontCMaps::from_doc(&doc);
+        let fonts = doc.get_page_fonts(page_id).unwrap();
+        let (_, has_gid_fonts) =
+            build_font_encodings(&doc, &fonts, &cmaps, &mut FontStyleCache::new());
+        has_gid_fonts
+    }
+
+    #[test]
+    fn type3_procedure_names_never_flag_the_page() {
+        // A Type3 font names its glyph procedures in /Differences — `g2`,
+        // `g10` — and has no glyph table those numbers could index; the
+        // same names on a font with a program and no ToUnicode do flag.
+        let mut doc = Document::with_version("1.4");
+        let differences = || {
+            Object::Array(vec![
+                2.into(),
+                Object::Name(b"g2".to_vec()),
+                Object::Name(b"g10".to_vec()),
+            ])
+        };
+        let type3 = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type3",
+            "FontBBox" => vec![0.into(), 0.into(), 1000.into(), 1000.into()],
+            "FontMatrix" => vec![0.001.into(), 0.into(), 0.into(), 0.001.into(), 0.into(), 0.into()],
+            "CharProcs" => dictionary! {},
+            "Encoding" => dictionary! { "Type" => "Encoding", "Differences" => differences() },
+            "FirstChar" => 2,
+            "LastChar" => 3,
+            "Widths" => vec![500.into(), 500.into()],
+        });
+        let truetype = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "TrueType",
+            "BaseFont" => "SyntheticSubset",
+            "Encoding" => dictionary! { "Type" => "Encoding", "Differences" => differences() },
+        });
+        let cmaps = FontCMaps::from_doc(&doc);
+        for (font_id, expected) in [(type3, false), (truetype, true)] {
+            let font_dict = doc.get_dictionary(font_id).unwrap().clone();
+            let fonts = std::collections::BTreeMap::from([(b"F1".to_vec(), &font_dict)]);
+            let (_, has_gid_fonts) =
+                build_font_encodings(&doc, &fonts, &cmaps, &mut FontStyleCache::new());
+            assert_eq!(has_gid_fonts, expected);
+        }
+    }
+
+    #[test]
+    fn gid_differences_with_covering_tounicode_are_not_flagged() {
+        // LibreOffice subsets write /gidNNNN Differences names alongside a
+        // ToUnicode CMap that decodes those codes; the page must not be
+        // flagged as unresolvable (which would suppress the whole document's
+        // markdown when every page carries such a font).
+        assert!(!gid_flagged(Some("<01> <2022>\n<02> <25E6>")));
+    }
+
+    #[test]
+    fn gid_differences_with_partial_tounicode_are_not_flagged() {
+        // An emoji ZWJ sequence maps whole on its first code; the remaining
+        // component-glyph codes are subset leftovers, not damage.
+        assert!(!gid_flagged(Some(
+            "<01> <D83DDC68200DD83DDC69200DD83DDC67>"
+        )));
+    }
+
+    #[test]
+    fn gid_differences_without_tounicode_are_flagged() {
+        assert!(
+            gid_flagged(None),
+            "gid glyphs without ToUnicode are unresolvable"
+        );
+    }
+
+    #[test]
+    fn gid_differences_with_disjoint_tounicode_are_flagged() {
+        // A ToUnicode that never addresses the gid codes leaves them
+        // unresolvable.
+        assert!(gid_flagged(Some("<10> <0041>")));
+    }
+
+    #[test]
+    fn gid_differences_with_replacement_char_tounicode_are_flagged() {
+        // A mapping to U+FFFD is not usable — extraction rejects it as an
+        // invalid CMap result — so it must not clear the gid flag.
+        assert!(gid_flagged(Some("<01> <FFFD>\n<02> <FFFD>")));
+    }
+
     #[test]
     fn parse_cid_w_array_range_and_consecutive() {
         use super::parse_cid_w_array;
+        use crate::fast::HashMap;
         use lopdf::{Document, Object};
-        use std::collections::HashMap;
 
         let doc = Document::new();
-        let mut widths = HashMap::new();
+        let mut widths = HashMap::default();
         let w = vec![
             Object::Integer(10),
             Object::Integer(12),
@@ -4947,12 +7019,12 @@ mod tests {
     #[test]
     fn parse_cid_w_array_repeated_full_ranges_stay_bounded() {
         use super::parse_cid_w_array;
+        use crate::fast::HashMap;
         use crate::tounicode::MAX_CID_W_EXPANSION;
         use lopdf::{Document, Object};
-        use std::collections::HashMap;
 
         let doc = Document::new();
-        let mut widths = HashMap::new();
+        let mut widths = HashMap::default();
         let mut w = Vec::new();
         for _ in 0..5_000 {
             w.push(Object::Integer(0));
@@ -4963,6 +7035,108 @@ mod tests {
         assert!(widths.len() <= MAX_CID_W_EXPANSION);
         assert_eq!(widths.get(&0), Some(&500));
         assert_eq!(widths.get(&65535), Some(&500));
+    }
+    #[test]
+    fn descriptor_fixed_pitch_flag_is_read_only_as_a_yes() {
+        let (doc, font_dict) = doc_with_descriptor(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "Tc1",
+            "ItalicAngle" => 0,
+            "Flags" => 1 | 32, // FixedPitch, Nonsymbolic
+        });
+        assert_eq!(
+            font_style(&doc, &font_dict, &mut FontStyleCache::new()).fixed_pitch,
+            Some(true)
+        );
+        // An unset bit says nothing: producers write /Flags 4 for any face.
+        let (doc, font_dict) = doc_with_descriptor(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "Tc1",
+            "ItalicAngle" => 0,
+            "Flags" => 4,
+        });
+        assert_eq!(
+            font_style(&doc, &font_dict, &mut FontStyleCache::new()).fixed_pitch,
+            None
+        );
+    }
+
+    #[test]
+    fn indirect_flags_are_resolved_before_their_bits_are_read() {
+        let mut doc = Document::with_version("1.4");
+        let flags_id = doc.add_object(Object::Integer(1 | (1 << 18))); // FixedPitch, ForceBold
+        let desc_id = doc.add_object(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "Tc1",
+            "ItalicAngle" => 0,
+            "Flags" => flags_id,
+        });
+        let font_dict = dictionary! {
+            "Type" => "Font",
+            "Subtype" => "TrueType",
+            "BaseFont" => "Tc1",
+            "FontDescriptor" => desc_id,
+        };
+        let style = font_style(&doc, &font_dict, &mut FontStyleCache::new());
+        assert!(style.bold);
+        assert_eq!(style.bold_source, Some(BoldSource::FontFlags));
+        assert_eq!(style.fixed_pitch, Some(true));
+    }
+
+    #[test]
+    fn embedded_post_table_declares_fixed_pitch() {
+        let (doc, font_dict) = embedded_font(
+            "ABCDEF+OpaqueFace",
+            sfnt_with_tables(0, Some((1 << 6, 400)), Some(true)),
+            dictionary! {},
+        );
+        let style = font_style(&doc, &font_dict, &mut FontStyleCache::new());
+        assert_eq!(style.fixed_pitch, Some(true));
+        assert!(!style.bold && style.bold_source.is_none());
+        // A program that says it is proportional leaves the question to the
+        // width table.
+        let (doc, font_dict) = embedded_font(
+            "ABCDEF+OpaqueFace",
+            sfnt_with_tables(0, Some((1 << 6, 400)), Some(false)),
+            dictionary! {},
+        );
+        assert_eq!(
+            font_style(&doc, &font_dict, &mut FontStyleCache::new()).fixed_pitch,
+            None
+        );
+    }
+
+    #[test]
+    fn bold_source_names_the_descriptor_flag_or_the_program() {
+        // ForceBold in the descriptor.
+        let (doc, font_dict) = doc_with_descriptor(dictionary! {
+            "Type" => "FontDescriptor",
+            "FontName" => "Tc1",
+            "ItalicAngle" => 0,
+            "Flags" => 1 << 18,
+        });
+        let style = font_style(&doc, &font_dict, &mut FontStyleCache::new());
+        assert!(style.bold);
+        assert_eq!(style.bold_source, Some(BoldSource::FontFlags));
+        // The embedded program's bold selection.
+        let (doc, font_dict) = embedded_font(
+            "ABCDEF+OpaqueFace",
+            sfnt_with_style_and_weight(0, Some((1 << 5, 700))),
+            dictionary! {},
+        );
+        let style = font_style(&doc, &font_dict, &mut FontStyleCache::new());
+        assert!(style.bold);
+        assert_eq!(style.bold_source, Some(BoldSource::FontFlags));
+        assert_eq!(style.weight, Some(700));
+        // A heavy weight class alone is not bold and names no source.
+        let (doc, font_dict) = embedded_font(
+            "ABCDEF+OpaqueFace",
+            sfnt_with_style_and_weight(0, Some((1 << 6, 700))),
+            dictionary! {},
+        );
+        let style = font_style(&doc, &font_dict, &mut FontStyleCache::new());
+        assert!(!style.bold);
+        assert_eq!(style.bold_source, None);
     }
 
     #[test]
@@ -5057,6 +7231,10 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "stale_cmap_tests.rs"]
+mod stale_cmap_tests;
 
 #[cfg(test)]
 #[path = "blank_glyph_tests.rs"]

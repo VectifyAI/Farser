@@ -2,11 +2,12 @@
 // The content-stream parsers use this pattern extensively. Allow crate-wide.
 #![allow(clippy::collapsible_match)]
 
-//! Farser: fast, search-first text extraction from PDFs.
+//! Farser: a fast PDF parser with two outputs, and OCR of the pages that need
+//! it (feature `ocr`).
 //!
-//! Every word of every page, in reading order, for a full-text (BM25) index;
-//! which pages need OCR and why; and, with the `ocr` feature, OCR of those
-//! pages.
+//! [`search`]: every word of every page, in reading order, for a full-text
+//! (BM25) index, and which pages need OCR and why. [`parse_mem`]: the document
+//! as Markdown, with its tables and headings.
 //!
 //! ```no_run
 //! let bytes = std::fs::read("document.pdf").unwrap();
@@ -21,14 +22,19 @@ pub(crate) mod adobe_korea1;
 mod bidi;
 mod bidi_mirroring;
 pub(crate) mod detector;
+mod document;
 pub(crate) mod extractor;
+mod fast;
 mod form_bbox_repair;
 pub(crate) mod glyph_names;
 mod mac_glyph_order;
+mod markdown;
+mod outline;
 mod overlong_numerals;
 mod pages;
 pub mod search;
 mod structure_tree;
+mod tables;
 mod text_quality;
 pub(crate) mod text_utils;
 pub(crate) mod tounicode;
@@ -41,6 +47,9 @@ pub use detector::{
     detect_pdf_type, detect_pdf_type_mem, detect_pdf_type_mem_with_config,
     detect_pdf_type_with_config, DetectionConfig, PdfType, PdfTypeResult, ScanStrategy,
 };
+pub use document::{
+    parse_file, parse_mem, Heading, ParseOptions, ParsedDocument, ParsedPage, TextSource,
+};
 pub use extractor::geometry::PageRotation;
 pub use extractor::page_box::PageBox;
 pub use glyph_names::glyph_to_char;
@@ -50,8 +59,9 @@ pub use types::{PdfRect, TextItem};
 /// The PDF object model that [`load_pdf`] returns and [`read_loaded_pages`] takes.
 pub use lopdf;
 
+use crate::fast::HashMap;
 use lopdf::Document;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 /// OCR reason emitted when the extracted text layer appears garbled due to

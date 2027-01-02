@@ -302,8 +302,8 @@ fn page_content_stream_past_budget_marks_scan_incomplete() {
             let (executed, counts, _scanned_forms) = scan_page_content(
                 &doc,
                 page_id,
-                &mut HashSet::new(),
-                &mut HashSet::new(),
+                &mut HashSet::default(),
+                &mut HashSet::default(),
                 &mut bytes_left,
             );
             assert!(executed.page_bytes_exceeded, "deflated {deflated}");

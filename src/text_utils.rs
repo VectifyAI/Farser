@@ -4,7 +4,84 @@
 //! No PDF parsing happens here — these are shared across the extraction
 //! and markdown pipelines.
 
-use crate::types::TextItem;
+use crate::types::{ItemType, TextItem};
+
+/// Return whether text is an explicit page-number expression.
+///
+/// This strict form is suitable before layout, where removing one numeric item
+/// from substantive text such as `Page 42 explains the result` would lose data.
+pub(crate) fn is_explicit_page_number_expression(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let is_number = |value: &str| {
+        !value.is_empty() && value.chars().all(|character| character.is_ascii_digit())
+    };
+
+    if trimmed.len() <= 4 && is_number(trimmed) {
+        return true;
+    }
+
+    if trimmed.len() >= 3 && trimmed.starts_with('-') && trimmed.ends_with('-') {
+        let inner = trimmed[1..trimmed.len() - 1].trim();
+        if is_number(inner) {
+            return true;
+        }
+    }
+
+    let lowercase = trimmed.to_ascii_lowercase();
+    if let Some(rest) = lowercase.strip_prefix("page") {
+        let words: Vec<&str> = rest.split_whitespace().collect();
+        if words.len() >= 3 && is_number(words[0]) && words[1] == "of" && is_number(words[2]) {
+            return true;
+        }
+        if words.len() >= 2 && words[0] == "of" && is_number(words[1]) {
+            return true;
+        }
+        return match words.as_slice() {
+            [] | ["of"] => true,
+            [number] => is_number(number),
+            ["of", total] => is_number(total),
+            [number, "of", total] => is_number(number) && is_number(total),
+            _ => false,
+        };
+    }
+
+    let words: Vec<&str> = lowercase.split_whitespace().collect();
+    match words.as_slice() {
+        [number, "of", total] => is_number(number) && is_number(total),
+        _ => false,
+    }
+}
+
+/// Return whether a completed Markdown line looks like a page number or a
+/// labeled running header.
+///
+/// At this stage the complete line and surrounding breaks are available, so a
+/// leading `Page N` remains compatible with the existing header cleanup even
+/// when the PDF appends a chapter or document title.
+pub(crate) fn is_page_number_line(text: &str) -> bool {
+    if is_explicit_page_number_expression(text) {
+        return true;
+    }
+
+    let lowercase = text.trim().to_ascii_lowercase();
+    lowercase.strip_prefix("page").is_some_and(|rest| {
+        let mut characters = rest.trim_start().chars().peekable();
+        let mut has_page_number = false;
+        while characters
+            .peek()
+            .is_some_and(|character| character.is_ascii_digit())
+        {
+            has_page_number = true;
+            characters.next();
+        }
+
+        has_page_number && characters.next().is_none_or(char::is_whitespace)
+    })
+}
 
 /// Check if a character is CJK (Chinese, Japanese, Korean).
 /// CJK languages don't use spaces between words, so word-boundary
@@ -104,6 +181,84 @@ pub(crate) fn rtl_line_base<T>(
         .max_by(|a, b| (a.x + a.width).total_cmp(&(b.x + b.width)))
         .and_then(|i| i.text.chars().rev().find(is_letter));
     !matches!((leftmost, rightmost), (Some(l), Some(r)) if !is_rtl_char(l) && !is_rtl_char(r))
+}
+
+/// Put the items of one line holding right-to-left text, given in screen
+/// order (ascending `x`), into reading order: the Unicode Bidirectional
+/// Algorithm's for a paragraph of the given base direction, with embedded
+/// runs of the other direction reading their own way (see `crate::bidi`).
+/// Item texts are already logical and stay as they are.
+pub(crate) fn reorder_bidi_line<T: Clone>(
+    items: &mut [T],
+    item_of: impl Fn(&T) -> &TextItem,
+    rtl_base: bool,
+) {
+    let order = crate::bidi::logical_line_order(
+        items,
+        |item| item_of(item).text.as_str(),
+        |item| {
+            let item = item_of(item);
+            (item.x, item.width)
+        },
+        |item| item_of(item).font_size,
+        |_| false,
+        None,
+        rtl_base,
+    );
+    let source: Vec<T> = items.to_vec();
+    for (slot, (index, _)) in order.into_iter().enumerate() {
+        items[slot] = source[index].clone();
+    }
+}
+
+/// Sort a table cell's items into RTL reading order: baseline bands (2pt
+/// tolerance) run top-to-bottom, items within a band read right-to-left with
+/// embedded LTR phrases and numbers reading forwards. Band-aware sorting
+/// keeps sub/superscript baseline jitter from breaking a line's X order,
+/// which a plain Y-then-X comparator would (`total_cmp` ties only on
+/// identical Y).
+pub(crate) fn sort_rtl_cell_items<T: Clone>(items: &mut [T], item_of: impl Fn(&T) -> &TextItem) {
+    items.sort_by(|a, b| item_of(b).line_y().total_cmp(&item_of(a).line_y()));
+    let mut start = 0;
+    while start < items.len() {
+        let y0 = item_of(&items[start]).line_y();
+        let mut end = start + 1;
+        while end < items.len() && (item_of(&items[end]).line_y() - y0).abs() <= 2.0 {
+            end += 1;
+        }
+        items[start..end].sort_by(|a, b| item_of(a).x.total_cmp(&item_of(b).x));
+        reorder_bidi_line(&mut items[start..end], &item_of, true);
+        start = end;
+    }
+}
+
+/// Sort a line's items into reading order. `page_rtl` is the direction of
+/// the surrounding page (see [`rtl_line_base`]).
+pub(crate) fn sort_line_items(items: &mut [TextItem], page_rtl: bool) {
+    // A line with right-to-left letters reads by the Unicode Bidirectional
+    // Algorithm, whichever direction dominates it.
+    if items.iter().any(|i| i.text.chars().any(is_rtl_char)) {
+        let rtl_base = rtl_line_base(items, |i| i, page_rtl);
+        items.sort_by(|a, b| a.x.total_cmp(&b.x));
+        reorder_bidi_line(items, |i| i, rtl_base);
+        return;
+    }
+    // An upside-down line of LTR runs (180°) reads towards -x: sort it by its
+    // mirrored position so the fragments come out in reading order.
+    // Non-text items on the line (links, form fields, images) are axis-aligned
+    // boxes reporting 0° and say nothing about the reading direction.
+    let mut text_runs = items
+        .iter()
+        .filter(|i| matches!(i.item_type, ItemType::Text));
+    let upside_down = text_runs.clone().next().is_some() && text_runs.all(|i| i.is_upside_down());
+    let key = |item: &TextItem| {
+        if upside_down {
+            -(item.x + item.width)
+        } else {
+            item.x
+        }
+    };
+    items.sort_by(|a, b| key(a).total_cmp(&key(b)));
 }
 
 /// Detect if a font name indicates bold style: a bold word ("Bold",
@@ -756,6 +911,12 @@ pub(crate) fn effective_width(item: &TextItem) -> f32 {
     }
 }
 
+/// The item's vertical extent — the counterpart of `effective_width`.
+#[cfg(test)]
+pub(crate) fn effective_height(item: &TextItem) -> f32 {
+    item.height
+}
+
 pub(crate) fn is_cid_font(font: &str) -> bool {
     font.starts_with("C2_") || font.starts_with("C0_")
 }
@@ -1013,6 +1174,239 @@ fn compute_single_char_join_threshold(items: &[TextItem]) -> f32 {
     }
 
     best_threshold.clamp(0.05, 2.0)
+}
+
+/// Determine if two adjacent text items should be joined without a space
+/// based on their physical positions on the page and character case.
+/// Uses a hybrid approach: position-based with case-aware thresholds.
+/// CID fonts emit one word per text operator with gaps ≈ 0 between words.
+/// Non-CID (Type1/TrueType) fonts emit phrases or fragments.
+pub(crate) fn should_join_items(
+    prev_item: &TextItem,
+    curr_item: &TextItem,
+    single_char_threshold: f32,
+) -> bool {
+    // If either text explicitly has leading/trailing spaces, respect them
+    if prev_item.text.ends_with(' ') || curr_item.text.starts_with(' ') {
+        return false;
+    }
+
+    // Get the last character of previous and first character of current
+    let prev_last = prev_item.text.trim_end().chars().last();
+    let curr_first = curr_item.text.trim_start().chars().next();
+
+    // Always join if current starts with punctuation that typically follows without space
+    // e.g., "www" + ".com" → "www.com", not "www .com"
+    if let Some(c) = curr_first {
+        if matches!(c, '.' | ',' | ';' | '!' | '?' | ')' | ']' | '}' | '\'') {
+            return true;
+        }
+    }
+
+    // After colons, add space if followed by alphanumeric (typical label:value pattern)
+    // e.g., "Clave:" + "T9N2I6" → "Clave: T9N2I6"
+    if let (Some(p), Some(c)) = (prev_last, curr_first) {
+        if p == ':' && c.is_alphanumeric() {
+            return false;
+        }
+    }
+
+    // When we have accurate width from font metrics, use a tight threshold
+    // Only measured widths earn the tight threshold: a width-less font's
+    // box is a half-em-per-glyph estimate (`advance_known == false`), which
+    // stays on the loose heuristic it always used. So does a rotated pair:
+    // a vertical run's `width` is its em, not its advance, and the x gap
+    // below says nothing about how far apart the runs read.
+    if prev_item.width > 0.0
+        && prev_item.advance_known
+        && prev_item.is_upright()
+        && curr_item.is_upright()
+    {
+        let gap = if prev_item.x <= curr_item.x {
+            // LTR: prev is left of curr
+            curr_item.x - (prev_item.x + prev_item.width)
+        } else {
+            // RTL: prev is right of curr
+            prev_item.x - (curr_item.x + curr_item.width)
+        };
+        let font_size = prev_item.font_size;
+
+        // Never join across column-scale gaps or large overlaps.
+        // Large negative gaps arise when Tc/Tw inflate item widths past
+        // where adjacent items actually start.
+        if gap > font_size * 3.0 || gap < -font_size {
+            return false;
+        }
+
+        // CID fonts (C2_*, C0_*) emit one word per text operator with gaps ≈ 0
+        // between words. Detect these and add spaces. Only applies to CID fonts —
+        // non-CID fonts (Type1/TrueType) emit phrases or fragments with small gaps
+        // from positioning imprecision and should NOT trigger this.
+        // Skip for CJK text — CJK languages don't use spaces between words.
+        let prev_chars = prev_item.text.trim().chars().count();
+        let curr_chars = curr_item.text.trim().chars().count();
+        let prev_last_char = prev_item.text.trim().chars().last();
+        let curr_first_char = curr_item.text.trim().chars().next();
+        let is_cjk =
+            prev_last_char.is_some_and(is_cjk_char) || curr_first_char.is_some_and(is_cjk_char);
+
+        if !is_cjk && gap >= 0.0 && gap < font_size * 0.01 && is_cid_font(&prev_item.font) {
+            let prev_word_count = prev_item.text.split_whitespace().count();
+
+            if prev_word_count >= 3 {
+                // Multi-word phrase from a line-level CID operator — likely mid-word boundary
+                return gap < font_size * 0.15;
+            }
+
+            // CID font: each text operator is a separate word. Always add space.
+            return false;
+        }
+
+        // Numeric continuity: digits, commas, periods, and percent signs that
+        // are positioned close together are almost always a single number.
+        // e.g., "34,20" + "8" → "34,208", "+13." + "0" + "%" → "+13.0%"
+        // Use a generous threshold since word spaces in numbers are rare.
+        // The lower bound (-font_size) rejects large overlaps caused by
+        // Tc/Tw–inflated item widths that make adjacent items appear to
+        // occupy the same space.
+        if let (Some(p), Some(c)) = (prev_last, curr_first) {
+            let prev_is_numeric = p.is_ascii_digit() || p == ',' || p == '.';
+            let curr_is_numeric = c.is_ascii_digit() || c == '%' || c == '.';
+            if prev_is_numeric && curr_is_numeric {
+                return gap > -font_size && gap < font_size * 0.3;
+            }
+            // Sign characters (+/-) followed by digits
+            if (p == '+' || p == '-') && c.is_ascii_digit() {
+                return gap > -font_size && gap < font_size * 0.3;
+            }
+        }
+
+        // When the adaptive threshold indicates Canva-style letter-spacing
+        // (all gaps wide), use character-width–based joining.
+        //
+        // Canva renders text character-by-character with CSS-style letter-spacing.
+        // For single-char prev items, gap/char_width gives a clean separation
+        // (~0.9–1.05 for letter gaps, ~1.5+ for word gaps).
+        // For multi-char prev, avg_char_width normalizes for character mix.
+        // Multi→multi pairs use the page-level threshold (gap/font_size).
+        if single_char_threshold > 0.20 {
+            if prev_chars == 1 {
+                // Single-char prev: its rendered width is an accurate reference
+                return gap < prev_item.width * 1.25;
+            }
+            if curr_chars == 1 {
+                // Multi→single: avg char width of prev normalises for
+                // wide/narrow character mix (e.g. "ilw" includes i,l,w)
+                let avg_char_width = prev_item.width / prev_chars as f32;
+                return gap < avg_char_width * 1.25;
+            }
+            // Both multi-char: use page-level threshold
+            return gap < font_size * single_char_threshold;
+        }
+
+        // Single-character fragment joined to a multi-character item: use a
+        // moderately generous threshold to rejoin split words like "b" + "illion"
+        // or "C" + "ultural". Gap near 0 = same word; gap ~0.2+ = different words.
+        if (prev_chars == 1) != (curr_chars == 1) {
+            return gap < font_size * 0.20;
+        }
+
+        // Both single-char: per-glyph positioning (character-by-character rendering).
+        // Intra-word gaps are ≈ 0, word boundaries are ≈ 0.15× font_size.
+        // For numeric chars (digits within "100,000"), use generous threshold.
+        // For alphabetic, use tight threshold (0.10) to reliably detect word
+        // boundaries in per-character PDFs like SEC filings.
+        if prev_chars == 1 && curr_chars == 1 {
+            if let (Some(p), Some(c)) = (prev_last, curr_first) {
+                let p_numeric = p.is_ascii_digit() || matches!(p, ',' | '.' | '%' | '+' | '-');
+                let c_numeric = c.is_ascii_digit() || matches!(c, ',' | '.' | '%');
+                if p_numeric && c_numeric {
+                    return gap < font_size * 0.25;
+                }
+            }
+            return gap < font_size * single_char_threshold;
+        }
+
+        // With accurate widths, a gap < 15% of font size means glyphs are
+        // adjacent (same word). Anything larger is a deliberate space.
+        // For multi-char items with a lowercase→lowercase junction, use a
+        // slightly wider threshold (0.18) to avoid mid-word space injection
+        // with imprecise CID font metrics (e.g. "enterta"+"inment").
+        // All-caps or mixed-case junctions keep the tighter 0.15 threshold
+        // to preserve word boundaries (e.g. "LCOE"+"WITH").
+        if prev_item.text.trim().chars().count() >= 2 && curr_item.text.trim().chars().count() >= 2
+        {
+            let prev_ends_lower = prev_item
+                .text
+                .trim()
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_lowercase());
+            let curr_starts_lower = curr_item
+                .text
+                .trim()
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_lowercase());
+            if prev_ends_lower && curr_starts_lower {
+                return gap < font_size * 0.18;
+            }
+        }
+        return gap < font_size * 0.15;
+    }
+
+    // Fallback: estimate width from font size heuristics
+    let char_width = prev_item.font_size * 0.45;
+
+    let prev_text_len = prev_item.text.chars().count() as f32;
+    let estimated_prev_width = prev_text_len * char_width;
+
+    // Calculate expected end position of previous item
+    let prev_end_x = prev_item.x + estimated_prev_width;
+
+    // Calculate gap between items
+    let gap = curr_item.x - prev_end_x;
+
+    // Never join across column-scale gaps (fallback path)
+    if gap > char_width * 6.0 {
+        return false;
+    }
+
+    // CJK text: always join adjacent items — CJK languages don't use spaces between words.
+    // The Latin case-based heuristics below would incorrectly insert spaces within CJK words.
+    let is_cjk = prev_last.is_some_and(is_cjk_char) || curr_first.is_some_and(is_cjk_char);
+    if is_cjk {
+        return gap < char_width * 0.8;
+    }
+
+    // Use different thresholds based on character case
+    // Same-case sequences (ALL CAPS or all lowercase) are more likely to be
+    // word fragments that got split. Mixed case suggests word boundaries.
+    match (prev_last, curr_first) {
+        (Some(p), Some(c)) if p.is_alphabetic() && c.is_alphabetic() => {
+            let same_case =
+                (p.is_uppercase() && c.is_uppercase()) || (p.is_lowercase() && c.is_lowercase());
+            if same_case {
+                // Same case: use generous threshold (likely same word fragment)
+                // e.g., "CONST" + "ANCIA" → "CONSTANCIA"
+                gap < char_width * 0.8
+            } else if p.is_lowercase() && c.is_uppercase() {
+                // Lowercase to uppercase transition (e.g., "presente" → "CONSTANCIA")
+                // This is typically a word boundary. In Spanish/English, words don't
+                // transition from lowercase to uppercase mid-word.
+                // Always add a space for this case, regardless of position.
+                false
+            } else {
+                // Uppercase to lowercase (e.g., "REGISTRO" → "para")
+                // Use stricter threshold (likely word boundary)
+                gap < char_width * 0.3
+            }
+        }
+        _ => {
+            // Non-alphabetic: use moderate threshold
+            gap < char_width * 0.5
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1483,6 +1877,86 @@ mod tests {
         assert_eq!(items[1].text, "12 \u{05DD}\u{05D5}\u{05DC}\u{05E9}");
     }
 
+    #[test]
+    fn sort_line_items_reads_embedded_latin_forwards() {
+        // Merged words of a line on a Hebrew page in screen order: the Latin
+        // phrase keeps its order, the RTL words come right to left. By its
+        // own letters the line is Latin-majority; the page's direction
+        // decides.
+        let mut items = vec![
+            make_rtl_item("\u{05D1}", 100.0, 700.0),
+            make_rtl_item("Financial", 120.0, 700.0),
+            make_rtl_item("Stability", 180.0, 700.0),
+            make_rtl_item("Board", 240.0, 700.0),
+            make_rtl_item("\u{05E9}\u{05DC}", 290.0, 700.0),
+        ];
+        items.reverse();
+        sort_line_items(&mut items, true);
+        let texts: Vec<&str> = items.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "\u{05E9}\u{05DC}",
+                "Financial",
+                "Stability",
+                "Board",
+                "\u{05D1}"
+            ]
+        );
+        // On a Latin page the same line reads left to right, the Hebrew
+        // words as two embedded runs.
+        sort_line_items(&mut items, false);
+        let texts: Vec<&str> = items.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            [
+                "\u{05D1}",
+                "Financial",
+                "Stability",
+                "Board",
+                "\u{05E9}\u{05DC}"
+            ]
+        );
+    }
+
+    #[test]
+    fn sort_line_items_takes_the_page_direction_for_latin_led_lines() {
+        // "IBM היא" displays with the Hebrew word at the left: by its own
+        // letters the line is Latin-majority and would read "היא IBM"; on a
+        // Hebrew page it reads "IBM היא".
+        let mut items = vec![
+            make_rtl_item("\u{05D4}\u{05D9}\u{05D0}", 100.0, 700.0),
+            make_rtl_item("IBM", 140.0, 700.0),
+        ];
+        sort_line_items(&mut items, false);
+        assert_eq!(items[0].text, "\u{05D4}\u{05D9}\u{05D0}");
+        sort_line_items(&mut items, true);
+        assert_eq!(items[0].text, "IBM");
+        assert_eq!(items[1].text, "\u{05D4}\u{05D9}\u{05D0}");
+    }
+
+    #[test]
+    fn sort_rtl_cell_items_respects_lines_and_jitter() {
+        // Two wrapped lines of an RTL cell; the second line's items carry
+        // sub/superscript baseline jitter (within the 2pt band). Lines must
+        // stay separate top-to-bottom, each line must read right-to-left
+        // despite the jitter, and LTR fragments from different visual lines
+        // must never be reordered together.
+        let mut items = vec![
+            make_rtl_item("\u{05D5}\u{05DD}", 100.0, 688.0),
+            make_rtl_item("CD", 160.0, 688.9),
+            make_rtl_item("AB", 100.0, 700.0),
+            make_rtl_item("\u{05E9}\u{05DC}", 160.0, 700.0),
+        ];
+        sort_rtl_cell_items(&mut items, |item| item);
+        let texts: Vec<&str> = items.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            ["\u{05E9}\u{05DC}", "AB", "CD", "\u{05D5}\u{05DD}"],
+            "line 1 right-to-left, then line 2 right-to-left"
+        );
+    }
+
     /// Helper to create a single-char TextItem at a given x position with width.
     fn make_char_item(ch: char, x: f32, width: f32, font_size: f32) -> TextItem {
         TextItem {
@@ -1663,6 +2137,285 @@ mod tests {
         assert_eq!(items[1].text, "World");
         assert_eq!(items[2].text, "Foo");
         assert_eq!(items[9].text, "Text");
+    }
+
+    #[test]
+    fn canva_style_items_join_correctly() {
+        // Simulate Canva PDF: "Hello" with 0.6× font_size letter-spacing
+        let fs = 12.0;
+        let char_w = fs * 0.5;
+        let intra_gap = fs * 0.6;
+        let word_gap = fs * 1.2;
+
+        let mut items = Vec::new();
+        let chars = ['H', 'e', 'l', 'l', 'o'];
+        for (i, &ch) in chars.iter().enumerate() {
+            let x = 100.0 + i as f32 * (char_w + intra_gap);
+            items.push(make_char_item(ch, x, char_w, fs));
+        }
+        // Space then "W"
+        let w_x = items.last().unwrap().x + char_w + word_gap;
+        items.push(make_char_item('W', w_x, char_w, fs));
+        let chars2 = ['o', 'r', 'l', 'd'];
+        for (i, &ch) in chars2.iter().enumerate() {
+            let x = w_x + (i + 1) as f32 * (char_w + intra_gap);
+            items.push(make_char_item(ch, x, char_w, fs));
+        }
+
+        let threshold = compute_single_char_join_threshold(&items);
+
+        // Intra-word pairs should join
+        assert!(
+            should_join_items(&items[0], &items[1], threshold),
+            "H+e should join with threshold {threshold}"
+        );
+        assert!(
+            should_join_items(&items[3], &items[4], threshold),
+            "l+o should join with threshold {threshold}"
+        );
+        // Word boundary should NOT join
+        assert!(
+            !should_join_items(&items[4], &items[5], threshold),
+            "o+W (word boundary) should NOT join with threshold {threshold}"
+        );
+    }
+
+    /// Helper to create a multi-char TextItem at a given position.
+    fn make_text_item(text: &str, x: f32, width: f32, font_size: f32) -> TextItem {
+        TextItem {
+            text: text.to_string(),
+            x,
+            y: 100.0,
+            width,
+            height: font_size,
+            font: "TestFont".to_string(),
+            font_tag: String::new(),
+            legacy_symbol_rewrite: false,
+            font_size,
+            page: 1,
+            is_bold: false,
+            is_italic: false,
+            font_weight: None,
+            bold_source: None,
+            fixed_pitch: None,
+            fill_color: None,
+            stroke_color: None,
+            render_mode: None,
+            is_underline: false,
+            is_strikeout: false,
+            layout_strikeout: false,
+            rotation: 0.0,
+            advance_known: true,
+            item_type: ItemType::Text,
+            mcid: None,
+            baseline_shift: 0.0,
+        }
+    }
+
+    #[test]
+    fn canva_width_based_single_char_prev_join() {
+        // Canva-style: single-char prev uses gap/prev.width < 1.25
+        let fs = 12.0;
+        let threshold = 0.90; // Canva page threshold
+
+        // "K" (w=7.9) → "a" (gap=8.12): letter gap, ratio=1.028 → JOIN
+        let k = make_text_item("K", 100.0, 7.9, fs);
+        let a = make_text_item("a", 115.9, 6.0, fs);
+        assert!(
+            should_join_items(&k, &a, threshold),
+            "K→a: gap/width={:.3}, should join",
+            (a.x - (k.x + k.width)) / k.width
+        );
+
+        // "f" (w=4.0) → "K" (gap=10.47): word boundary, ratio=2.618 → SPLIT
+        let f = make_text_item("f", 193.0, 4.0, fs);
+        let k2 = make_text_item("K", 207.47, 7.9, fs);
+        assert!(
+            !should_join_items(&f, &k2, threshold),
+            "f→K: gap/width={:.3}, should split",
+            (k2.x - (f.x + f.width)) / f.width
+        );
+    }
+
+    #[test]
+    fn canva_width_based_multi_to_single_join() {
+        // Multi→single: uses avg_char_width of prev
+        let fs = 12.0;
+        let threshold = 0.90;
+
+        // "ilw" (w=23.6, 3 chars) → "a" (gap=9.42): intra-word, avg=7.87, ratio=1.197 → JOIN
+        let ilw = make_text_item("ilw", 320.0, 23.6, fs);
+        let a = make_text_item("a", 353.0, 6.0, fs);
+        assert!(
+            should_join_items(&ilw, &a, threshold),
+            "ilw→a: avg_ratio={:.3}, should join (intra-word 'railway')",
+            (a.x - (ilw.x + ilw.width)) / (ilw.width / 3.0)
+        );
+
+        // "rich" (w=34.8, 4 chars) → "m" (gap=14.01): word boundary, avg=8.7, ratio=1.610 → SPLIT
+        let rich = make_text_item("rich", 229.0, 34.8, fs);
+        let m = make_text_item("m", 277.8, 10.7, fs);
+        assert!(
+            !should_join_items(&rich, &m, threshold),
+            "rich→m: avg_ratio={:.3}, should split (word boundary)",
+            (m.x - (rich.x + rich.width)) / (rich.width / 4.0)
+        );
+    }
+
+    #[test]
+    fn canva_width_based_multi_to_multi_page_threshold() {
+        // Multi→multi: uses page-level threshold (gap/font_size < threshold)
+        let fs = 12.0;
+        let threshold = 0.90;
+
+        // "rib" (w=25.0) → "ib" (gap=7.01): intra-word, r=0.584 → JOIN
+        let rib = make_text_item("rib", 236.0, 25.0, fs);
+        let ib = make_text_item("ib", 268.0, 14.0, fs);
+        assert!(
+            should_join_items(&rib, &ib, threshold),
+            "rib→ib: ratio={:.3}, should join (intra-word)",
+            (ib.x - (rib.x + rib.width)) / fs
+        );
+
+        // "ized" (w=35.9) → "fo" (gap=13.92): word boundary, r=1.160 → SPLIT
+        let ized = make_text_item("ized", 142.0, 35.9, fs);
+        let fo = make_text_item("fo", 191.8, 13.8, fs);
+        assert!(
+            !should_join_items(&ized, &fo, threshold),
+            "ized→fo: ratio={:.3}, should split (word boundary)",
+            (fo.x - (ized.x + ized.width)) / fs
+        );
+    }
+
+    fn geometry_item(width: f32, font_size: f32, rotation: f32) -> TextItem {
+        TextItem {
+            baseline_shift: 0.0,
+            text: "abcd".to_string(),
+            x: 0.0,
+            y: 0.0,
+            width,
+            height: font_size,
+            rotation,
+            advance_known: true,
+            font: String::new(),
+            font_tag: String::new(),
+            legacy_symbol_rewrite: false,
+            font_size,
+            page: 1,
+            is_bold: false,
+            is_italic: false,
+            font_weight: None,
+            bold_source: None,
+            fixed_pitch: None,
+            fill_color: None,
+            stroke_color: None,
+            render_mode: None,
+            is_underline: false,
+            is_strikeout: false,
+            layout_strikeout: false,
+            item_type: ItemType::Text,
+            mcid: None,
+        }
+    }
+
+    #[test]
+    fn join_threshold_ignores_a_vertical_runs_em_width() {
+        // For a vertical run `width` is its em, so the tight measured-width
+        // path would read the x gap to the next run as a word boundary. The
+        // pair falls back to the loose heuristic instead — which the same
+        // geometry laid out upright does not.
+        let mut prev = geometry_item(10.0, 30.0, 90.0);
+        prev.text = "ab".to_string();
+        prev.x = 100.0;
+        prev.font_size = 10.0;
+        let mut curr = geometry_item(10.0, 30.0, 90.0);
+        curr.text = "cd".to_string();
+        curr.x = 112.5;
+        curr.font_size = 10.0;
+        assert!(should_join_items(&prev, &curr, 0.1));
+
+        prev.rotation = 0.0;
+        prev.height = 10.0;
+        curr.rotation = 0.0;
+        curr.height = 10.0;
+        assert!(!should_join_items(&prev, &curr, 0.1));
+    }
+
+    #[test]
+    fn upside_down_lines_sort_right_to_left() {
+        // A 180° run reads towards -x: the fragment painted first sits at
+        // the largest x and must come first.
+        let mut hello = geometry_item(30.0, 10.0, 180.0);
+        hello.text = "HELLO".to_string();
+        hello.x = 300.0;
+        let mut world = geometry_item(30.0, 10.0, 180.0);
+        world.text = "WORLD".to_string();
+        world.x = 260.0;
+        let mut items = vec![world.clone(), hello.clone()];
+        sort_line_items(&mut items, false);
+        let texts: Vec<&str> = items.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(texts, ["HELLO", "WORLD"]);
+
+        // Mixed or upright lines keep ascending x.
+        items[0].rotation = 0.0;
+        sort_line_items(&mut items, false);
+        let texts: Vec<&str> = items.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(texts, ["WORLD", "HELLO"]);
+
+        // A link box on the line is axis-aligned (0°) and must not defeat the
+        // mirrored sort of the text around it.
+        let mut link = geometry_item(5.0, 10.0, 0.0);
+        link.text = "link".to_string();
+        link.x = 291.0;
+        link.item_type = ItemType::Link("https://example.com/".to_string());
+        let mut items = vec![world, link, hello];
+        sort_line_items(&mut items, false);
+        let texts: Vec<&str> = items.iter().map(|i| i.text.as_str()).collect();
+        assert_eq!(texts, ["HELLO", "link", "WORLD"]);
+
+        // An RTL line whose runs report 180° keeps the classic RTL order,
+        // first word at the largest x: mirroring it would reverse the text.
+        let mut first = geometry_item(30.0, 10.0, 180.0);
+        first.text = "\u{05E9}\u{05DC}\u{05D5}\u{05DD}".to_string();
+        first.x = 140.0;
+        let mut second = geometry_item(30.0, 10.0, 180.0);
+        second.text = "\u{05E2}\u{05D5}\u{05DC}\u{05DD}".to_string();
+        second.x = 100.0;
+        let mut items = vec![second.clone(), first.clone()];
+        sort_line_items(&mut items, false);
+        assert_eq!(items[0].text, first.text);
+        assert_eq!(items[1].text, second.text);
+    }
+
+    #[test]
+    fn extent_helpers_pass_the_box_through() {
+        // Estimates for width-less fonts are laid into the box at extraction
+        // and flagged, so the helpers never second-guess a positive width;
+        // a box without one — measured zero or backwards — falls back to
+        // half an em per character so layout has a footprint to reason with.
+        let mut zero = geometry_item(0.0, 10.0, 0.0);
+        zero.text = "ab".to_string();
+        zero.font_size = 10.0;
+        assert!(zero.advance_known);
+        assert_eq!(
+            (effective_width(&zero), effective_height(&zero)),
+            (10.0, 10.0)
+        );
+        let mut backwards = zero.clone();
+        backwards.width = -1.7;
+        assert_eq!(effective_width(&backwards), 10.0);
+        let mut unmeasured = zero.clone();
+        unmeasured.advance_known = false;
+        assert_eq!(effective_width(&unmeasured), 10.0);
+        let mut estimated = geometry_item(20.0, 10.0, 0.0);
+        estimated.advance_known = false;
+        assert_eq!(effective_width(&estimated), 20.0);
+        let mut short = geometry_item(6.0, 10.0, 45.0);
+        short.height = 5.0;
+        assert_eq!(
+            (effective_width(&short), effective_height(&short)),
+            (6.0, 5.0)
+        );
     }
 
     #[test]

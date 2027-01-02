@@ -3,8 +3,9 @@
 **A fast PDF parser for search, written in Rust.**
 
 Farser turns PDFs into plain text for full-text (BM25) search: every word on every page, in an
-order that keeps phrases together, at well under a millisecond a page. It does not rebuild the
-layout (no Markdown, headings or tables). It tells you which pages need OCR, and can OCR them.
+order that keeps phrases together, at well under a millisecond a page. It also gives the document
+as Markdown, with its headings and tables, at around a millisecond a page or less. It tells you
+which pages need OCR, and can OCR them.
 
 ```bash
 pip install farser          # native text
@@ -17,6 +18,11 @@ import farser
 pages = farser.search_text("paper.pdf")            # [{"page": 1, "text": ..., "width": ..., ...}]
 pages = farser.search_text("scan.pdf", ocr="tiny") # OCR the pages without trustworthy text
 pages = farser.search_text(data, pages=[1, 3], word_boxes=True)  # a path or bytes
+
+doc = farser.parse("paper.pdf")       # Markdown; ocr="tiny" reads scans too
+doc["markdown"], doc["title"]
+doc["headings"]                       # [{"page": 1, "title": "Abstract"}, ...], without levels
+doc["pages"]                          # [{"page": 1, "markdown": ..., "needs_ocr": False, ...}, ...]
 
 farser.detect("doc.pdf")             # type, metadata, which pages need OCR and why
 farser.detect_and_search("doc.pdf")  # both, from one read of the document

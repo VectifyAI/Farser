@@ -2,10 +2,10 @@
 //!
 //! This module parses ToUnicode CMaps to convert CID-encoded text to Unicode.
 
+use crate::fast::{HashMap, HashSet};
 use log::{debug, warn};
 use lopdf::{Document, Object, ObjectId};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 
@@ -71,6 +71,12 @@ impl CidDecodeStats {
         self.codes = self.codes.saturating_add(other.codes);
         self.interpolated = self.interpolated.saturating_add(other.interpolated);
         self.unmapped = self.unmapped.saturating_add(other.unmapped);
+    }
+
+    /// Whether the CMap lacked an entry for any of the codes.
+    #[cfg(test)]
+    pub fn has_gaps(&self) -> bool {
+        self.interpolated > 0 || self.unmapped > 0
     }
 }
 
@@ -317,10 +323,10 @@ fn differences_named_codes(
     codes: &[u16],
 ) -> HashSet<u16> {
     if font_subtype(font_dict) == Some(&b"Type0"[..]) {
-        return HashSet::new();
+        return HashSet::default();
     }
     let Some(encoding) = crate::extractor::fonts::parse_font_encoding(doc, font_dict) else {
-        return HashSet::new();
+        return HashSet::default();
     };
     codes
         .iter()
@@ -1175,7 +1181,7 @@ impl ToUnicodeCMap {
         for &code in codes {
             if let Some(text) = source
                 .lookup(code)
-                .filter(|text| !text.is_empty() && !text.contains('\u{FFFD}'))
+                .filter(|text| !text.is_empty() && !crate::text_quality::has_undecoded(text))
             {
                 self.char_map.insert(code, text);
             }
@@ -1227,6 +1233,18 @@ impl ToUnicodeCMap {
             .text
     }
 
+    /// [`Self::decode_cids`] with the counts of codes decoded and, for a
+    /// two-byte CMap, of the codes it had no entry for: those read from
+    /// their neighbours ([`Self::gap_fill`]) and those left as U+FFFD. The
+    /// string is empty when more than half of the codes were unmapped, so
+    /// the caller can fall through to other decoding methods; the counts
+    /// are reported either way.
+    #[cfg(test)]
+    pub fn decode_cids_with_stats(&self, bytes: &[u8]) -> (String, CidDecodeStats) {
+        let decoded = self.decode_cids_with(bytes, |out, label| out.push_str(label));
+        (decoded.text, decoded.stats)
+    }
+
     /// Decode `bytes` as [`decode_cids`](Self::decode_cids) does, appending
     /// what each mapped code reads as through `append` (given the text so
     /// far and the code's text; the stand-in for a code without an entry —
@@ -1257,7 +1275,7 @@ impl ToUnicodeCMap {
                 stats.codes += 1;
                 let code = b as u16;
                 match self.lookup_code(code) {
-                    CodeMapping::Text(s) if !s.contains('\u{FFFD}') => {
+                    CodeMapping::Text(s) if !crate::text_quality::has_undecoded(&s) => {
                         append(&mut result, &s);
                         contributing += 1;
                     }
@@ -1285,7 +1303,7 @@ impl ToUnicodeCMap {
                     stats.codes += 1;
                     let cid = u16::from_be_bytes([chunk[0], chunk[1]]);
                     match self.lookup_code(cid) {
-                        CodeMapping::Text(s) if !s.contains('\u{FFFD}') => {
+                        CodeMapping::Text(s) if !crate::text_quality::has_undecoded(&s) => {
                             append(&mut result, &s);
                             contributing += 1;
                         }
@@ -1392,7 +1410,7 @@ impl ToUnicodeCMap {
         self.gap_fills = if self.code_byte_length != 1 && !self.cid_passthrough {
             self.compute_gap_fills()
         } else {
-            HashMap::new()
+            HashMap::default()
         };
     }
 
@@ -1468,7 +1486,7 @@ impl ToUnicodeCMap {
     /// Every gap [`Self::gap_fill`] reads, computed over the entries.
     fn compute_gap_fills(&self) -> HashMap<u16, char> {
         let runs = self.mapped_runs();
-        let mut fills = HashMap::new();
+        let mut fills = HashMap::default();
         // Whether each run rises, read once however many gaps it borders.
         let mut rises: Vec<Option<bool>> = vec![None; runs.len()];
         let mut run_rises = |index: usize| -> bool {
@@ -1552,7 +1570,7 @@ impl ToUnicodeCMap {
     /// 16-bit domain. Later overlapping ranges that would have introduced new
     /// CIDs after that many visits are truncated.
     pub fn remap_to_sequential(&self) -> ToUnicodeCMap {
-        let mut cid_to_unicode: HashMap<u16, String> = HashMap::new();
+        let mut cid_to_unicode: HashMap<u16, String> = HashMap::default();
         expand_bfranges_for_remap(&self.ranges, &mut cid_to_unicode, MAX_CID_W_EXPANSION);
 
         // char_map entries override range entries
@@ -1914,7 +1932,7 @@ const MAX_PREMISE_CHECK_CODES: usize = 1024;
 fn cmap_keyed_by_glyph_index(cmap: &ToUnicodeCMap, cid_to_gid: &[u16]) -> Option<bool> {
     let usable = |code: u16| {
         cmap.lookup(code)
-            .is_some_and(|text| !text.is_empty() && !text.contains('\u{FFFD}'))
+            .is_some_and(|text| !text.is_empty() && !crate::text_quality::has_undecoded(text))
     };
     let (mut at_cid, mut at_glyph) = (0usize, 0usize);
     for (cid, &gid) in (0..=u16::MAX)
@@ -1992,7 +2010,9 @@ fn program_reads_cmap_as_written(
             .take(MAX_PREMISE_CHECK_CODES)
             .filter(|&code| {
                 cmap.lookup(code).is_some_and(|text| {
-                    !text.is_empty() && !text.contains('\u{FFFD}') && reads_as(code, &text)
+                    !text.is_empty()
+                        && !crate::text_quality::has_undecoded(&text)
+                        && reads_as(code, &text)
                 })
             })
             .count()
@@ -2313,7 +2333,7 @@ fn strip_pua_char(ch: char) -> char {
 /// cmap gives it, and names the glyphs the cmap leaves out.
 pub(crate) fn build_gid_to_unicode(face: &ttf_parser::Face<'_>) -> Option<HashMap<u16, String>> {
     let cmap_chars = cmap_glyph_chars(face);
-    let mut gid_to_unicode: HashMap<u16, String> = HashMap::new();
+    let mut gid_to_unicode: HashMap<u16, String> = HashMap::default();
     for gid in (0..face.number_of_glyphs()).chain(cmap_chars.keys().copied()) {
         if gid_to_unicode.contains_key(&gid) {
             continue;
@@ -2334,7 +2354,7 @@ pub(crate) fn build_gid_to_unicode(face: &ttf_parser::Face<'_>) -> Option<HashMa
 /// subtables give it, the first (lowest) code point of each glyph: the
 /// part of [`build_gid_to_unicode`] that has to read the whole font.
 pub(crate) fn cmap_glyph_chars(face: &ttf_parser::Face<'_>) -> HashMap<u16, char> {
-    let mut chars: HashMap<u16, char> = HashMap::new();
+    let mut chars: HashMap<u16, char> = HashMap::default();
     for subtable in face.tables().cmap.iter().flat_map(|cmap| cmap.subtables) {
         let is_symbol =
             subtable.platform_id == ttf_parser::PlatformId::Windows && subtable.encoding_id == 0;
@@ -2848,7 +2868,7 @@ fn build_encoding_cmap_from_font(
             let enc = name.as_slice();
             if enc == b"Identity-H" || enc == b"Identity-V" {
                 return Some(EncodingCMap {
-                    map: HashMap::new(),
+                    map: HashMap::default(),
                     code_byte_length: 2,
                     is_identity: true,
                 });
@@ -2910,7 +2930,7 @@ fn parse_encoding_cmap_stream(data: &[u8]) -> Option<EncodingCMap> {
         }
     }
 
-    let mut map = HashMap::new();
+    let mut map = HashMap::default();
     let mut assigned = 0usize;
     let mut pos = 0;
     while let Some(start) = text[pos..].find("begincidchar") {
@@ -3097,7 +3117,7 @@ fn assign_encoding_cid(
 }
 
 fn parse_binary_cmap_encoding(data: &[u8]) -> Result<EncodingCMap, String> {
-    let mut map: HashMap<u16, u16> = HashMap::new();
+    let mut map: HashMap<u16, u16> = HashMap::default();
     let mut max_code_size: u8 = 1;
     let use_cmap = read_binary_cmap(data, |item| match item {
         BinaryCMapItem::CodeSpace { size } => max_code_size = max_code_size.max(size as u8),
@@ -3186,7 +3206,7 @@ pub(crate) fn cid_values_look_like_unicode(cid_font_dict: &lopdf::Dictionary) ->
     // The /W array format: [cid [w1 w2 ...]] or [cid_start cid_end w].
     // Collect unique CIDs only: repeating a full-width range must not grow a
     // temporary vector (or the sort) with the range length on every copy.
-    let mut seen = HashSet::new();
+    let mut seen = HashSet::default();
     let mut i = 0;
     while i < w_arr.len() && seen.len() < MAX_CID_W_EXPANSION {
         if let Ok(cid) = w_arr[i].as_i64() {
@@ -3309,6 +3329,14 @@ pub struct CMapEntry {
 }
 
 impl FontCMaps {
+    /// Build FontCMaps from a lopdf Document model.
+    ///
+    /// Iterates every page, collects fonts (including Form XObject fonts),
+    /// and parses any `/ToUnicode` streams via lopdf's decompression.
+    pub fn from_doc(doc: &Document) -> Self {
+        Self::from_doc_pages(doc, None)
+    }
+
     /// Build FontCMaps for specific pages only. Pass `None` for all pages.
     pub fn from_doc_pages(doc: &Document, page_filter: Option<&HashSet<u32>>) -> Self {
         Self::from_doc_pages_inner(doc, page_filter, false)
@@ -3319,7 +3347,7 @@ impl FontCMaps {
         page_filter: Option<&HashSet<u32>>,
         skip_truetype_fallback: bool,
     ) -> Self {
-        let mut by_obj_num: HashMap<u32, CMapEntry> = HashMap::new();
+        let mut by_obj_num: HashMap<u32, CMapEntry> = HashMap::default();
 
         for (page_num, &page_id) in doc.get_pages().iter() {
             if let Some(filter) = page_filter {
@@ -3722,7 +3750,7 @@ impl FontCMaps {
             Err(_) => return,
         };
 
-        let mut visited = HashSet::new();
+        let mut visited = HashSet::default();
 
         if let Some(resources) = resource_dict {
             Self::walk_xobject_fonts(resources, doc, by_obj_num, &mut visited);
@@ -4375,6 +4403,33 @@ endbfrange
         );
     }
 
+    #[test]
+    fn a_string_of_mostly_control_destinations_keeps_its_markers() {
+        // One letter and three control destinations: the markers are the
+        // CMap's own reading of those codes, not a sign that the CMap is
+        // the wrong reading of the string, so the string is not abandoned
+        // — while the coverage still counts the three as unmapped.
+        let cmap = ToUnicodeCMap::parse(
+            b"1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n\
+              4 beginbfchar\n<0001> <0063>\n<0002> <0002>\n<0003> <0003>\n<0004> <0004>\nendbfchar\n",
+        )
+        .unwrap();
+        let (text, stats) = cmap.decode_cids_with_stats(&[0, 1, 0, 2, 0, 3, 0, 4]);
+        assert_eq!(text, "c\u{FFFD}\u{FFFD}\u{FFFD}");
+        assert_eq!(
+            stats,
+            CidDecodeStats {
+                codes: 4,
+                interpolated: 0,
+                unmapped: 3
+            }
+        );
+        // Codes without any entry still abandon the reading past half.
+        let (text, stats) = cmap.decode_cids_with_stats(&[0, 1, 0, 9, 0, 9, 0, 9]);
+        assert_eq!(text, "");
+        assert_eq!(stats.unmapped, 3);
+    }
+
     /// The promotion of a fallback with more entries than the ToUnicode
     /// CMap over a sequential remap is the inline-CMap builder's alone: the
     /// page-font collection never did it, and passes `promote` false. The
@@ -4638,7 +4693,7 @@ endbfrange
         // 5,000 copies of `<0003> <ffff>` must stop after 65,536 CID visits,
         // not 5,000 × ~65,533 expansions.
         let ranges = vec![(3u16, 65535u16, 0x41u32); 5_000];
-        let mut map = std::collections::HashMap::new();
+        let mut map = crate::fast::HashMap::default();
         let assigned = expand_bfranges_for_remap(&ranges, &mut map, MAX_CID_W_EXPANSION);
         assert_eq!(assigned, MAX_CID_W_EXPANSION);
         assert!(map.len() <= MAX_CID_W_EXPANSION);
@@ -4678,6 +4733,40 @@ endbfrange
         assert_eq!(cmap.min_source_cid(), Some(3));
     }
 
+    #[test]
+    fn test_unmapped_2byte_cids_skipped() {
+        let cmap_content = r#"
+1 begincodespacerange
+<0000><FFFF>
+endcodespacerange
+1 beginbfchar
+<0041> <0041>
+endbfchar
+"#;
+        let cmap = ToUnicodeCMap::parse(cmap_content.as_bytes()).unwrap();
+        assert_eq!(cmap.code_byte_length, 2);
+
+        // CID 0x4279 is unmapped - should NOT produce CJK character
+        let bytes = [0x42, 0x79];
+        let result = cmap.decode_cids(&bytes);
+        assert!(
+            !result.contains('䉹'),
+            "Unmapped 2-byte CIDs should not produce CJK"
+        );
+        // Beside a mapped code it reads as a replacement character, not as
+        // nothing, so the lost glyph stays visible in the text.
+        let (text, stats) = cmap.decode_cids_with_stats(&[0x00, 0x41, 0x42, 0x79]);
+        assert_eq!(text, "A\u{FFFD}");
+        assert_eq!(
+            stats,
+            CidDecodeStats {
+                codes: 2,
+                interpolated: 0,
+                unmapped: 1
+            }
+        );
+    }
+
     /// A two-byte CMap of `bfrange` lines, each `(first, last, base)`.
     fn cmap_of_ranges(ranges: &[(u16, u16, u32)]) -> ToUnicodeCMap {
         let mut content = String::from("1 begincodespacerange\n<0000><FFFF>\nendcodespacerange\n");
@@ -4700,6 +4789,91 @@ endbfrange
         }
         cmap.refresh_gap_fills();
         cmap
+    }
+
+    fn decode_codes(cmap: &ToUnicodeCMap, codes: &[u16]) -> (String, CidDecodeStats) {
+        let bytes: Vec<u8> = codes.iter().flat_map(|code| code.to_be_bytes()).collect();
+        cmap.decode_cids_with_stats(&bytes)
+    }
+
+    #[test]
+    fn gap_inside_a_run_of_letters_reads_as_the_letters_between() {
+        // A..I at 36..44, K..N at 46..49 and Q..Z at 52..61 leave holes at
+        // 45 and 50..51: J, O and P.
+        let cmap = cmap_of_ranges(&[(3, 3, 0x20), (36, 44, 0x41), (46, 49, 0x4B), (52, 61, 0x51)]);
+        assert_eq!(cmap.gap_fill(45), Some('J'));
+        assert_eq!(cmap.gap_fill(50), Some('O'));
+        assert_eq!(cmap.gap_fill(51), Some('P'));
+        let (text, stats) = decode_codes(&cmap, &[45, 36, 61, 61, 3, 51, 50, 47, 46, 36]);
+        assert_eq!(text, "JAZZ POLKA");
+        assert_eq!(
+            stats,
+            CidDecodeStats {
+                codes: 10,
+                interpolated: 3,
+                unmapped: 0
+            }
+        );
+        assert!(stats.has_gaps());
+    }
+
+    #[test]
+    fn gap_inside_a_run_of_digits_reads_as_the_digit() {
+        // 0..2 at 19..21 and 4..9 at 23..28: code 22 is 3.
+        let cmap = cmap_of_ranges(&[(3, 3, 0x20), (19, 21, 0x30), (23, 28, 0x34)]);
+        assert_eq!(cmap.gap_fill(22), Some('3'));
+        assert_eq!(decode_codes(&cmap, &[20, 22, 26]).0, "137");
+    }
+
+    #[test]
+    fn gap_across_a_change_of_case_or_of_kind_is_not_read() {
+        // Z at 61 and a at 68 lie seven apart in code and in code point,
+        // but on either side of the case change.
+        let cmap = cmap_of_ranges(&[(36, 61, 0x41), (68, 93, 0x61)]);
+        assert_eq!(cmap.gap_fill(62), None);
+        let (text, stats) = decode_codes(&cmap, &[36, 62, 68]);
+        assert_eq!(text, "A\u{FFFD}a");
+        assert_eq!(
+            stats,
+            CidDecodeStats {
+                codes: 3,
+                interpolated: 0,
+                unmapped: 1
+            }
+        );
+        // 9 at 28 and A at 36 lie eight apart both ways: a digit and a letter.
+        let cmap = cmap_of_ranges(&[(19, 28, 0x30), (36, 61, 0x41)]);
+        assert_eq!(cmap.gap_fill(30), None);
+        assert_eq!(decode_codes(&cmap, &[28, 30, 36]).0, "9\u{FFFD}A");
+    }
+
+    #[test]
+    fn gap_at_the_edge_of_the_mapped_codes_is_not_read() {
+        let cmap = cmap_of_ranges(&[(36, 44, 0x41)]);
+        assert_eq!(cmap.gap_fill(35), None);
+        assert_eq!(cmap.gap_fill(45), None);
+        let (text, stats) = decode_codes(&cmap, &[44, 45]);
+        assert_eq!(text, "I\u{FFFD}");
+        assert_eq!(
+            stats,
+            CidDecodeStats {
+                codes: 2,
+                interpolated: 0,
+                unmapped: 1
+            }
+        );
+    }
+
+    #[test]
+    fn gap_whose_neighbours_lie_closer_in_code_point_than_in_code_is_not_read() {
+        // A at 36 and C at 39: one letter cannot fill two codes.
+        let cmap = cmap_of_ranges(&[(36, 36, 0x41), (39, 39, 0x43)]);
+        assert_eq!(cmap.gap_fill(37), None);
+        assert_eq!(cmap.gap_fill(38), None);
+        assert_eq!(
+            decode_codes(&cmap, &[36, 37, 38, 39]).0,
+            "A\u{FFFD}\u{FFFD}C"
+        );
     }
 
     #[test]
@@ -4777,6 +4951,71 @@ endbfrange
             cmap.refresh_gap_fills();
             assert_eq!(cmap.gap_fill(0x42), filled, "{byte_length}-byte CMap");
         }
+    }
+
+    #[test]
+    fn a_passthrough_cmap_has_no_gap_table() {
+        // A CMap that passes CIDs through as code points never asks for a
+        // gap: the code between its entries reads as its own code point,
+        // and counts as read, not interpolated.
+        let mut cmap = ToUnicodeCMap::new();
+        cmap.code_byte_length = 2;
+        cmap.cid_passthrough = true;
+        cmap.char_map.insert(0x41, "A".to_string());
+        cmap.char_map.insert(0x43, "C".to_string());
+        cmap.refresh_gap_fills();
+        assert_eq!(cmap.gap_fill(0x42), None);
+        let (text, stats) = decode_codes(&cmap, &[0x41, 0x42, 0x43]);
+        assert_eq!(text, "ABC");
+        assert_eq!((stats.interpolated, stats.unmapped), (0, 0));
+    }
+
+    #[test]
+    fn ranges_pushed_out_of_order_are_read_once_refreshed() {
+        // A caller that fills `ranges` itself, in any order: the refresh
+        // orders them for the lookup, and the gaps between them read.
+        let mut cmap = ToUnicodeCMap::new();
+        cmap.code_byte_length = 2;
+        cmap.ranges.push((52, 61, 0x51)); // Q..Z
+        cmap.ranges.push((36, 44, 0x41)); // A..I
+        cmap.ranges.push((46, 49, 0x4B)); // K..N
+        cmap.refresh_gap_fills();
+        assert_eq!(cmap.lookup(36).as_deref(), Some("A"));
+        assert_eq!(cmap.lookup(55).as_deref(), Some("T"));
+        assert_eq!(cmap.gap_fill(45), Some('J'));
+        assert_eq!(cmap.gap_fill(50), Some('O'));
+        assert_eq!(decode_codes(&cmap, &[45, 36, 61, 61, 50]).0, "JAZZO");
+    }
+
+    #[test]
+    fn gaps_follow_the_entries_once_refreshed() {
+        let mut cmap = cmap_of_entries(&[(36, "A"), (38, "C")]);
+        assert_eq!(decode_codes(&cmap, &[37]).0, "B");
+        // An entry changed after a decode: the refreshed table reads the
+        // gap as the entries now say, and so does the next decode.
+        cmap.char_map.insert(38, "Z".to_string());
+        cmap.refresh_gap_fills();
+        assert_eq!(cmap.gap_fill(37), None);
+        assert_eq!(decode_codes(&cmap, &[36, 37]).0, "A\u{FFFD}");
+        cmap.char_map.insert(38, "C".to_string());
+        cmap.char_map.insert(39, "D".to_string());
+        cmap.refresh_gap_fills();
+        assert_eq!(decode_codes(&cmap, &[37, 39]).0, "BD");
+    }
+
+    #[test]
+    fn a_string_more_than_half_unmapped_still_fails() {
+        let cmap = cmap_of_ranges(&[(36, 36, 0x41)]);
+        let (text, stats) = decode_codes(&cmap, &[36, 100, 101]);
+        assert!(text.is_empty());
+        assert_eq!(
+            stats,
+            CidDecodeStats {
+                codes: 3,
+                interpolated: 0,
+                unmapped: 2
+            }
+        );
     }
 
     #[test]

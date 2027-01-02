@@ -48,6 +48,14 @@ impl PageBox {
         (page_box.x1 > page_box.x0 && page_box.y1 > page_box.y0).then_some(page_box)
     }
 
+    pub fn width(&self) -> f32 {
+        self.x1 - self.x0
+    }
+
+    pub fn height(&self) -> f32 {
+        self.y1 - self.y0
+    }
+
     /// `None` when the boxes do not overlap. Built directly rather than via
     /// [`PageBox::from_corners`], whose corner normalization would turn a
     /// disjoint pair into a phantom box.
@@ -446,6 +454,7 @@ mod tests {
             y1: 70.0,
             x2: 160.0,
             y2: 70.0,
+            page: 1,
         }];
         page_box.translate_page(&mut items, &mut rects, &mut lines, PageRotation::Upright);
         assert_eq!((items[0].x, items[0].y), (70.0, 240.0));

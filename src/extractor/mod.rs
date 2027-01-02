@@ -8,8 +8,10 @@ pub(crate) mod content_decode;
 pub(crate) mod content_stream;
 pub(crate) mod fonts;
 pub(crate) mod geometry;
+mod layout;
 mod links;
 pub(crate) mod page_box;
+pub(crate) mod reading_order;
 mod scripts;
 mod text_paint;
 mod type1;
@@ -17,14 +19,14 @@ pub(crate) mod underline;
 pub(crate) mod word_gaps;
 mod xobjects;
 
+use crate::fast::{HashMap, HashSet};
 use crate::text_utils::{is_cjk_char, is_rtl_text};
 use crate::tounicode::FontCMaps;
-use crate::types::{CMapCoverageByFont, PageExtraction, RunCoverage, TextItem};
+use crate::types::{CMapCoverageByFont, PageExtraction, PdfLine, PdfRect, RunCoverage, TextItem};
 use crate::PdfError;
 use log::debug;
 use lopdf::{Document, Object, ObjectId};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 
 use content_stream::extract_page_text_items_with_options;
 pub(crate) use content_stream::TextExtractionOptions;
@@ -34,19 +36,45 @@ use links::{extract_form_fields, extract_page_links};
 pub(crate) use page_box::{visible_page_box, PageBox};
 
 // Re-export public types so existing `crate::extractor::X` paths keep working.
+#[cfg(test)]
+use crate::text_utils::is_bold_font;
+#[cfg(test)]
+use crate::text_utils::is_italic_font;
 pub(crate) use fonts::FontStyleCache;
+pub(crate) use layout::detect_columns;
+#[cfg(test)]
+use layout::filter_markdown_page_numbers;
+pub(crate) use layout::filter_markdown_page_numbers_with_removed_pages;
+pub(crate) use layout::group_into_lines_with_thresholds;
+pub(crate) use layout::group_prefiltered_items_into_lines;
+pub(crate) use layout::is_newspaper_layout;
+pub(crate) use layout::ColumnRegion;
+#[cfg(test)]
+pub(crate) use layout::{group_into_lines, group_into_lines_preserving_all_text};
 pub(crate) use scripts::merge_subscript_items;
 pub(crate) use xobjects::FormWalkBudget;
-
-// ---------------------------------------------------------------------------
-// Public API
-// ---------------------------------------------------------------------------
 
 pub(crate) fn trace_text_preview(text: &str, max_chars: usize) -> &str {
     match text.char_indices().nth(max_chars) {
         Some((idx, _)) => &text[..idx],
         None => text,
     }
+}
+
+/// A PDF's positioned text, every page of it, in the visible-page-box frame.
+#[cfg(test)]
+pub(crate) fn extract_text_with_positions_mem(buffer: &[u8]) -> Result<Vec<TextItem>, PdfError> {
+    let (doc, _) = crate::load_document_from_mem(buffer)?;
+    let font_cmaps = FontCMaps::from_doc(&doc);
+    let ((items, _, _), ..) = extract_positioned_text_impl(
+        &doc,
+        &font_cmaps,
+        None,
+        TextExtractionOptions::default(),
+        None,
+        CoordinateFrame::VisiblePageBox,
+    )?;
+    Ok(items)
 }
 
 // ---------------------------------------------------------------------------
@@ -73,6 +101,47 @@ pub(crate) type DocumentExtraction = (
     CMapCoverageByFont,
 );
 
+/// Extract positioned text, rectangles, and line segments from a pre-loaded document.
+///
+/// Also returns per-page adaptive join thresholds for Canva-style pages.
+#[cfg(test)]
+pub(crate) fn extract_positioned_text_from_doc(
+    doc: &Document,
+    font_cmaps: &FontCMaps,
+    page_filter: Option<&HashSet<u32>>,
+) -> Result<DocumentExtraction, PdfError> {
+    extract_positioned_text_impl(
+        doc,
+        font_cmaps,
+        page_filter,
+        TextExtractionOptions::default(),
+        None,
+        CoordinateFrame::UserSpace,
+    )
+}
+
+/// [`extract_positioned_text_from_doc`] of every page, and the same pages'
+/// runs as painted: what Markdown and the headings are made from, in one walk.
+pub(crate) fn extract_with_runs(
+    doc: &Document,
+    font_cmaps: &FontCMaps,
+) -> Result<(DocumentExtraction, Vec<crate::PageItems>), PdfError> {
+    let mut runs = Vec::new();
+    let extraction = extract_positioned_text_impl_keeping_runs(
+        doc,
+        font_cmaps,
+        None,
+        TextExtractionOptions {
+            keep_runs: true,
+            ..TextExtractionOptions::default()
+        },
+        None,
+        CoordinateFrame::UserSpace,
+        Some(&mut runs),
+    )?;
+    Ok((extraction, runs))
+}
+
 /// Positioned text of the selected pages (1-indexed `page_filter`, all when
 /// `None`) in the visible-page-box frame, for the search text path.
 /// `include_invisible` keeps Tr 3 text (an OCR layer under a scan).
@@ -92,7 +161,20 @@ pub(crate) fn extract_for_search(
             ..TextExtractionOptions::default()
         },
         None,
+        CoordinateFrame::VisiblePageBox,
     )
+}
+
+/// Coordinate frame of the geometry a positioned-text extraction returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CoordinateFrame {
+    /// Raw PDF user space, as written in the content stream. The markdown
+    /// pipeline works here; its page-edge heuristics never leave it.
+    UserSpace,
+    /// The visible page box ([`PageBox`]) with its lower-left corner as the
+    /// origin — the frame of a rendered page image. Public position APIs
+    /// return this so items can be intersected with rendered regions.
+    VisiblePageBox,
 }
 
 fn extract_positioned_text_impl(
@@ -101,40 +183,43 @@ fn extract_positioned_text_impl(
     page_filter: Option<&HashSet<u32>>,
     options: TextExtractionOptions,
     required_pages: Option<&HashSet<u32>>,
+    frame: CoordinateFrame,
 ) -> Result<DocumentExtraction, PdfError> {
-    extract_positioned_text_impl_keeping_skipped(
+    extract_positioned_text_impl_keeping_runs(
         doc,
         font_cmaps,
         page_filter,
         options,
         required_pages,
+        frame,
         None,
     )
 }
 
-/// [`extract_positioned_text_impl`], which also pushes each page it skips,
-/// with the page's error, onto `skipped`.
-fn extract_positioned_text_impl_keeping_skipped(
+/// [`extract_positioned_text_impl`], which also pushes each page's runs as
+/// painted onto `kept`.
+fn extract_positioned_text_impl_keeping_runs(
     doc: &Document,
     font_cmaps: &FontCMaps,
     page_filter: Option<&HashSet<u32>>,
     options: TextExtractionOptions,
     required_pages: Option<&HashSet<u32>>,
-    mut skipped: Option<&mut Vec<(u32, PdfError)>>,
+    frame: CoordinateFrame,
+    mut kept: Option<&mut Vec<crate::PageItems>>,
 ) -> Result<DocumentExtraction, PdfError> {
     let pages = doc.get_pages();
     let mut all_items = Vec::new();
     let mut all_rects = Vec::new();
     let mut all_lines = Vec::new();
-    let mut page_thresholds: PageThresholds = HashMap::new();
-    let mut gid_encoded_pages: HashSet<u32> = HashSet::new();
+    let mut page_thresholds: PageThresholds = HashMap::default();
+    let mut gid_encoded_pages: HashSet<u32> = HashSet::default();
     // Per font, the codes shown through its CMap over every extracted page.
     let mut cmap_coverage = CMapCoverageByFont::new();
     // Pages whose coordinate frame was turned (see `PageRotation`): the
     // document-level annotation items appended below must follow.
-    let mut page_rotations: PageRotations = HashMap::new();
+    let mut page_rotations: PageRotations = HashMap::default();
     // Visible page box per extracted page, for the form-field shift below.
-    let mut page_boxes: HashMap<u32, PageBox> = HashMap::new();
+    let mut page_boxes: HashMap<u32, PageBox> = HashMap::default();
 
     let selected: Vec<(u32, ObjectId)> = pages
         .iter()
@@ -148,6 +233,7 @@ fn extract_positioned_text_impl_keeping_skipped(
     {
         let page_num = &page_num;
         let ExtractedPage {
+            runs,
             mut items,
             mut rects,
             mut lines,
@@ -164,13 +250,20 @@ fn extract_positioned_text_impl_keeping_skipped(
                     "page {}: skipping context-only extraction error: {}",
                     page_num, error
                 );
-                if let Some(skipped) = skipped.as_mut() {
-                    skipped.push((*page_num, error));
-                }
                 continue;
             }
             Err(error) => return Err(error),
         };
+        if let Some(kept) = kept.as_mut() {
+            kept.push(crate::PageItems {
+                page: *page_num,
+                page_box: page_box.unwrap_or(PageBox::LETTER),
+                page_box_declared: page_box.is_some(),
+                rotate: page_box::page_rotate_degrees(doc, page_id),
+                frame_rotation: coords_rotated,
+                items: runs,
+            });
+        }
         if coords_rotated != geometry::PageRotation::Upright {
             page_rotations.insert(*page_num, coords_rotated);
         }
@@ -187,6 +280,9 @@ fn extract_positioned_text_impl_keeping_skipped(
         }
         if threshold > 0.10 {
             page_thresholds.insert(*page_num, threshold);
+        }
+        if !options.lean {
+            suppress_table_underlines(&mut items, &rects, &lines, *page_num);
         }
         debug!(
             "page {}: {} text items, {} rects, {} lines{}",
@@ -217,7 +313,7 @@ fn extract_positioned_text_impl_keeping_skipped(
         // Public position APIs report geometry relative to the visible page
         // box; the markdown pipeline stays in raw user space.
         let frame_box = page_box.unwrap_or(PageBox::LETTER);
-        {
+        if frame == CoordinateFrame::VisiblePageBox {
             frame_box.translate_page(&mut items, &mut rects, &mut lines, coords_rotated);
         }
         page_boxes.insert(*page_num, frame_box);
@@ -246,7 +342,7 @@ fn extract_positioned_text_impl_keeping_skipped(
                 cx >= bx0 - 6.0 && cx <= bx1 + 6.0 && cy >= by0 - 6.0 && cy <= by1 + 6.0
             });
         }
-        {
+        if frame == CoordinateFrame::VisiblePageBox {
             // The link rects were turned with the page above, so they take
             // the same turned shift as the page's items.
             frame_box.translate_items(&mut links, coords_rotated);
@@ -259,6 +355,7 @@ fn extract_positioned_text_impl_keeping_skipped(
         &pages,
         page_filter,
         &page_rotations,
+        frame,
         &page_boxes,
     ));
 
@@ -276,6 +373,8 @@ fn extract_positioned_text_impl_keeping_skipped(
 /// the visible page box when off-page text reads as a neighbouring page, and
 /// with letter-spaced runs repaired.
 pub(crate) struct ExtractedPage {
+    /// The runs as painted, under `keep_runs`.
+    pub(crate) runs: Vec<TextItem>,
     pub(crate) items: Vec<TextItem>,
     pub(crate) rects: Vec<crate::types::PdfRect>,
     pub(crate) lines: Vec<crate::types::PdfLine>,
@@ -334,12 +433,16 @@ pub(crate) fn extract_pages(
     }
 }
 
-type PageResult = (
+/// What the walk of one page gives: its items, rects and lines; whether it
+/// has GID-encoded fonts; its frame's turn; whether it skipped invisible text;
+/// its runs' CMap coverage; and, under `keep_runs`, the runs as painted.
+pub(crate) type PageResult = (
     PageExtraction,
     bool,
     geometry::PageRotation,
     bool,
     Vec<RunCoverage>,
+    Vec<TextItem>,
 );
 
 fn finish_page(
@@ -354,6 +457,7 @@ fn finish_page(
         coords_rotated,
         _skipped_invisible,
         mut run_coverage,
+        mut runs,
     ) = extraction;
     // Clip to the visible page box: single-page extracts and imposed
     // spreads keep neighboring pages' content in the stream, positioned
@@ -400,6 +504,7 @@ fn finish_page(
         if bx1 - bx0 >= 72.0 && by1 - by0 >= 72.0 && coherent {
             let before = items.len();
             items.retain(|it| !outside(it));
+            runs.retain(|it| !outside(it));
             // The runs left out take their CMap coverage with them; a
             // run without a position (see `RunCoverage`) stays.
             run_coverage.retain(|run| match run.position {
@@ -440,7 +545,9 @@ fn finish_page(
         }
     }
     let letterspace_threshold = crate::text_utils::fix_letterspaced_items(&mut items);
+    crate::text_utils::fix_letterspaced_items(&mut runs);
     ExtractedPage {
+        runs,
         items,
         rects,
         lines,
@@ -462,6 +569,7 @@ fn form_field_items(
     pages: &std::collections::BTreeMap<u32, ObjectId>,
     page_filter: Option<&HashSet<u32>>,
     page_rotations: &PageRotations,
+    frame: CoordinateFrame,
     page_boxes: &HashMap<u32, PageBox>,
 ) -> Vec<TextItem> {
     // Page ObjectId → page number, for form field extraction
@@ -476,7 +584,7 @@ fn form_field_items(
                 .copied()
                 .unwrap_or(geometry::PageRotation::Upright);
             rotation.rotate_box(&mut item.x, &mut item.y, &mut item.width, &mut item.height);
-            {
+            if frame == CoordinateFrame::VisiblePageBox {
                 let frame_box = page_boxes.get(&item.page).copied().unwrap_or_else(|| {
                     pages
                         .get(&item.page)
@@ -490,9 +598,93 @@ fn form_field_items(
         .collect()
 }
 
+fn suppress_table_underlines(
+    items: &mut [TextItem],
+    rects: &[PdfRect],
+    lines: &[PdfLine],
+    page: u32,
+) {
+    if !items
+        .iter()
+        .any(|item| item.is_underline || item.layout_strikeout)
+    {
+        return;
+    }
+
+    let mut table_item_indices: HashSet<usize> = HashSet::default();
+    // A detected "table" that swallows nearly every text item on the page
+    // is a detection artifact (prose pages with boxed callouts or stacked
+    // underline rules read as one giant grid), not a real table — letting
+    // it through here erased every legitimate underline on the page
+    // (text_dense__underline: rect detection claimed 52/52 items). Real
+    // ruled tables share the page with headings, captions, and body text.
+    let plausible = |table: &crate::tables::Table| {
+        // Content sanity gate: prose pages with boxed callouts and stacked
+        // underline rules can detect as a structurally rich "table" that
+        // swallows every item on the page (text_dense__underline: a 4x8
+        // grid claiming 52/52 items, one "cell" holding 806 chars of body
+        // text) — suppressing there erased every legitimate underline on
+        // the page. Real data-table cells are short values; a cell with
+        // hundreds of characters means the grid captured flowing prose.
+        let lens: Vec<usize> = table
+            .cells
+            .iter()
+            .flatten()
+            .filter(|cell| !cell.trim().is_empty())
+            .map(|cell| cell.chars().count())
+            .collect();
+        if lens.is_empty() {
+            return false;
+        }
+        let long = lens.iter().filter(|&&n| n > 100).count();
+        (long as f32) < (lens.len() as f32) * 0.3
+    };
+
+    if !rects.is_empty() {
+        let (rect_tables, _) = crate::tables::detect_tables_from_rects(items, rects, page);
+        for table in rect_tables.iter().filter(|t| plausible(t)) {
+            table_item_indices.extend(table.item_indices.iter().copied());
+        }
+    }
+
+    if !lines.is_empty() {
+        for table in crate::tables::detect_tables_from_lines(items, lines, page)
+            .iter()
+            .filter(|t| plausible(t))
+        {
+            table_item_indices.extend(table.item_indices.iter().copied());
+        }
+    }
+
+    // A cell's bottom border sits in the underline window, but no border
+    // crosses the middle of a cell's glyphs, so a strikethrough inside a
+    // table (a struck value, or a redline page whose rules read as a grid)
+    // is kept as a decoration. It stays out of layout evidence, which never
+    // saw strikes inside ruled tables.
+    for index in table_item_indices {
+        if let Some(item) = items.get_mut(index) {
+            item.is_underline = false;
+            item.layout_strikeout = false;
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Shared helpers (used by submodules via `super::`)
 // ---------------------------------------------------------------------------
+
+/// Return true when this item should participate in text-layout
+/// heuristics (column detection, table grid detection, line grouping).
+///
+/// Image XObjects emit a positional placeholder via
+/// `extract_text_with_positions` (so layout-aware callers can crop +
+/// caption figures), but their bboxes don't carry text glyphs and would
+/// skew column/row clustering if they reached the heuristics. Hyperlinks
+/// and form fields *do* participate — the existing logic treats them as
+/// text-like and we keep that.
+pub(crate) fn is_text_layout_item(item: &crate::types::TextItem) -> bool {
+    !matches!(item.item_type, crate::types::ItemType::Image)
+}
 
 /// Map a (u, v) point in unit-square coordinates through the 6-element CTM
 /// to page-space. CTM format is `[a, b, c, d, e, f]` per
@@ -1533,7 +1725,7 @@ fn glyph_run_word_gap_floor(gaps: &[f32]) -> Option<f32> {
 }
 
 /// Bold and plain runs are kept apart whatever said they were bold: with
-/// `PositionOptions::bold_from_weight` the weight class has already had its
+/// `TextExtractionOptions::bold_from_weight` the weight class has already had its
 /// say in `is_bold` (see `content_stream::read_bold_from_weight`), so runs
 /// of different weight split only where the bold verdict changes.
 /// `visual_rtl` says the page's right-to-left runs are stored in visual
@@ -1574,7 +1766,7 @@ fn merge_text_items_with_clips(
     let page_rtl: HashMap<u32, bool> = items
         .iter()
         .map(|item| item.page)
-        .collect::<std::collections::HashSet<u32>>()
+        .collect::<crate::fast::HashSet<u32>>()
         .into_iter()
         .map(|page| {
             let rtl = is_rtl_text(items.iter().filter(|i| i.page == page).map(|i| &i.text));
@@ -2024,8 +2216,9 @@ pub(crate) fn get_number(obj: &Object) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::text_utils::{is_cjk_char, is_rtl_char, is_rtl_text};
-    use crate::types::ItemType;
+    use crate::text_utils::{is_cjk_char, is_rtl_char, is_rtl_text, sort_line_items};
+    use crate::types::{ItemType, PdfLine, TextLine};
+    use layout::{detect_columns, is_newspaper_layout, ColumnRegion};
 
     /// Glyph-per-item run at `fs`=12 with the given inter-glyph gap (pt).
     #[test]
@@ -2223,6 +2416,16 @@ mod tests {
     fn with_mcid(mut item: TextItem) -> TextItem {
         item.mcid = Some(1);
         item
+    }
+
+    fn make_line(x1: f32, y1: f32, x2: f32, y2: f32) -> PdfLine {
+        PdfLine {
+            x1,
+            y1,
+            x2,
+            y2,
+            page: 1,
+        }
     }
 
     #[test]
@@ -2572,6 +2775,130 @@ mod tests {
     }
 
     #[test]
+    fn recovered_bold_preserves_word_spacing_at_style_boundary() {
+        // A 0.1-em gap is a word boundary in merging, but the later line
+        // assembler joins gaps below 0.15 em. Recovering bold must not lose
+        // the space that the original all-plain merge would have emitted.
+        let plain = vec![
+            make_merge_item("KEY", 100.0, 24.0),
+            make_merge_item("Body", 125.2, 24.0),
+        ];
+        let original = merge_text_items(plain.clone());
+        let mut styled = plain;
+        styled[0].is_bold = true;
+        let recovered = merge_text_items(styled);
+        assert_eq!(original[0].text, "KEY Body");
+        assert_eq!(recovered.len(), 2);
+        assert!(recovered[0].is_bold && !recovered[1].is_bold);
+        assert_eq!(recovered[0].text, "KEY ");
+        assert_eq!(recovered[1].text, "Body");
+        assert_eq!(
+            recovered
+                .iter()
+                .map(|item| item.text.as_str())
+                .collect::<String>(),
+            original[0].text
+        );
+        let line = TextLine {
+            items: recovered,
+            y: 100.0,
+            page: 1,
+            adaptive_threshold: 0.1,
+        };
+        assert_eq!(line.text(), "KEY Body");
+        assert_eq!(
+            line.text_with_formatting(true, false, false),
+            "**KEY** Body"
+        );
+    }
+
+    #[test]
+    fn recovered_bold_keeps_zero_gap_word_fragments_joined() {
+        let plain = vec![
+            make_merge_item("un", 100.0, 12.0),
+            make_merge_item("known", 112.0, 30.0),
+        ];
+        let original = merge_text_items(plain.clone());
+        let mut styled = plain;
+        styled[0].is_bold = true;
+        let recovered = merge_text_items(styled);
+        assert_eq!(original[0].text, "unknown");
+        assert_eq!(recovered.len(), 2);
+        assert!(recovered[0].is_bold && !recovered[1].is_bold);
+        assert_eq!(
+            recovered
+                .iter()
+                .map(|item| item.text.as_str())
+                .collect::<String>(),
+            original[0].text
+        );
+        let line = TextLine {
+            items: recovered,
+            y: 100.0,
+            page: 1,
+            adaptive_threshold: 0.1,
+        };
+        assert_eq!(line.text(), "unknown");
+        assert_eq!(line.text_with_formatting(true, false, false), "**un**known");
+    }
+
+    #[test]
+    fn bold_numeric_fragments_keep_line_assembly_spacing() {
+        for (parts, gap, expected) in [
+            (
+                vec![("0", false), (".", true), ("86", false)],
+                1.2,
+                "0**.**86",
+            ),
+            (vec![("0.", true), ("86", false)], 1.2, "**0.**86"),
+            (vec![(".", true), ("42", false)], 1.2, "**.**42"),
+            (
+                vec![("12 ", false), (".", true), ("55", false)],
+                1.2,
+                "12 **.**55",
+            ),
+            (
+                vec![("12", false), (" .", true), ("55", false)],
+                1.2,
+                "12 **.**55",
+            ),
+            (vec![("1", false), ("23", true)], 1.2, "1**23**"),
+            (vec![("12", true), ("%", false)], 1.2, "**12**%"),
+            (vec![("+", true), ("12", false)], 1.2, "**+**12"),
+            (
+                vec![("1", false), (",", true), ("25", false)],
+                1.2,
+                "1**,**25",
+            ),
+            (vec![("Done.", true), ("2", false)], 1.2, "**Done.** 2"),
+            (vec![("0. ", true), ("86", false)], 1.2, "**0.** 86"),
+            (vec![("0.", true), ("86", false)], 4.8, "**0.** 86"),
+            (vec![("KEY ", true), ("Body", false)], 1.2, "**KEY** Body"),
+            (vec![("KEY", true), (" Body", false)], 1.2, "**KEY** Body"),
+        ] {
+            let mut x = 100.0;
+            let items = parts
+                .into_iter()
+                .map(|(text, bold)| {
+                    let width = text.len() as f32 * 6.0;
+                    let mut item = make_merge_item(text, x, width);
+                    item.is_bold = bold;
+                    x += width + gap;
+                    item
+                })
+                .collect();
+            let line = TextLine {
+                items: merge_text_items(items),
+                y: 100.0,
+                page: 1,
+                adaptive_threshold: 0.1,
+            };
+            assert_eq!(line.text_with_formatting(true, false, false), expected);
+            assert_eq!(line.text(), expected.replace("**", ""));
+        }
+    }
+
+    #[test]
     fn non_bold_style_boundaries_keep_existing_spacing() {
         for style in 0..3 {
             let mut first = make_merge_item("KEY", 100.0, 24.0);
@@ -2727,6 +3054,1384 @@ mod tests {
     }
 
     #[test]
+    fn suppress_table_underlines_clears_underlines_but_keeps_strikeouts() {
+        let mut items = vec![
+            make_merge_item("H1", 125.0, 20.0),
+            make_merge_item("H2", 225.0, 20.0),
+            make_merge_item("A", 125.0, 20.0),
+            make_merge_item("B", 225.0, 20.0),
+        ];
+        items[0].y = 490.0;
+        items[1].y = 490.0;
+        items[2].y = 470.0;
+        items[3].y = 470.0;
+        for item in &mut items {
+            item.is_underline = true;
+            item.is_strikeout = true;
+            item.layout_strikeout = true;
+        }
+        let lines = vec![
+            make_line(100.0, 500.0, 300.0, 500.0),
+            make_line(100.0, 480.0, 300.0, 480.0),
+            make_line(100.0, 460.0, 300.0, 460.0),
+            make_line(100.0, 460.0, 100.0, 500.0),
+            make_line(200.0, 460.0, 200.0, 500.0),
+            make_line(300.0, 460.0, 300.0, 500.0),
+        ];
+
+        suppress_table_underlines(&mut items, &[], &lines, 1);
+
+        assert!(items.iter().all(|item| !item.is_underline));
+        assert!(items.iter().all(|item| item.is_strikeout));
+        assert!(items.iter().all(|item| !item.layout_strikeout));
+
+        for item in &mut items {
+            item.layout_strikeout = true;
+        }
+        suppress_table_underlines(&mut items, &[], &lines, 1);
+        assert!(items
+            .iter()
+            .all(|item| item.is_strikeout && !item.layout_strikeout));
+    }
+
+    #[test]
+    fn test_group_into_lines() {
+        let items = vec![
+            TextItem {
+                text: "Hello".into(),
+                x: 100.0,
+                y: 700.0,
+                width: 50.0,
+                height: 12.0,
+                font: "F1".into(),
+                font_tag: String::new(),
+                legacy_symbol_rewrite: false,
+                font_size: 12.0,
+                page: 1,
+                is_bold: false,
+                is_italic: false,
+                font_weight: None,
+                bold_source: None,
+                fixed_pitch: None,
+                fill_color: None,
+                stroke_color: None,
+                render_mode: None,
+                is_underline: false,
+                is_strikeout: false,
+                layout_strikeout: false,
+                rotation: 0.0,
+                advance_known: true,
+                item_type: ItemType::Text,
+                mcid: None,
+                baseline_shift: 0.0,
+            },
+            TextItem {
+                text: "World".into(),
+                x: 160.0,
+                y: 700.0,
+                width: 50.0,
+                height: 12.0,
+                font: "F1".into(),
+                font_tag: String::new(),
+                legacy_symbol_rewrite: false,
+                font_size: 12.0,
+                page: 1,
+                is_bold: false,
+                is_italic: false,
+                font_weight: None,
+                bold_source: None,
+                fixed_pitch: None,
+                fill_color: None,
+                stroke_color: None,
+                render_mode: None,
+                is_underline: false,
+                is_strikeout: false,
+                layout_strikeout: false,
+                rotation: 0.0,
+                advance_known: true,
+                item_type: ItemType::Text,
+                mcid: None,
+                baseline_shift: 0.0,
+            },
+            TextItem {
+                text: "Next line".into(),
+                x: 100.0,
+                y: 680.0,
+                width: 80.0,
+                height: 12.0,
+                font: "F1".into(),
+                font_tag: String::new(),
+                legacy_symbol_rewrite: false,
+                font_size: 12.0,
+                page: 1,
+                is_bold: false,
+                is_italic: false,
+                font_weight: None,
+                bold_source: None,
+                fixed_pitch: None,
+                fill_color: None,
+                stroke_color: None,
+                render_mode: None,
+                is_underline: false,
+                is_strikeout: false,
+                layout_strikeout: false,
+                rotation: 0.0,
+                advance_known: true,
+                item_type: ItemType::Text,
+                mcid: None,
+                baseline_shift: 0.0,
+            },
+        ];
+
+        let lines = group_into_lines(items);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text(), "Hello World");
+        assert_eq!(lines[1].text(), "Next line");
+    }
+
+    #[test]
+    fn preserving_all_text_keeps_numeric_page_footer() {
+        let mut page_number = make_merge_item("42", 100.0, 12.0);
+        page_number.y = 50.0;
+
+        assert!(group_into_lines(vec![page_number.clone()]).is_empty());
+
+        let lines = group_into_lines_preserving_all_text(vec![page_number]);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text(), "42");
+    }
+
+    #[test]
+    fn inline_numeric_run_near_page_edge_is_not_removed() {
+        let mut items = vec![
+            make_merge_item("Total", 100.0, 30.0),
+            make_merge_item("730", 136.0, 18.0),
+            make_merge_item("seats", 160.0, 30.0),
+        ];
+        for item in &mut items {
+            item.y = 780.0;
+        }
+
+        let lines = group_into_lines(items);
+
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text(), "Total 730 seats");
+    }
+
+    #[test]
+    fn numeric_page_footer_separated_from_label_is_removed() {
+        let mut page_number = make_merge_item("42", 25.0, 12.0);
+        page_number.y = 50.0;
+        let mut footer_label = make_merge_item("DOCUMENT FOOTER", 60.0, 100.0);
+        footer_label.y = 50.0;
+
+        let lines = group_into_lines(vec![page_number, footer_label]);
+
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text(), "DOCUMENT FOOTER");
+    }
+
+    #[test]
+    fn decorative_marker_does_not_contextualize_numeric_page_footer() {
+        let mut marker = make_merge_item("•", 19.0, 6.0);
+        marker.y = 30.0;
+        let mut page_number = make_merge_item("42", 37.0, 10.0);
+        page_number.y = 30.0;
+        let mut footer_label = make_merge_item("Company report footer", 68.0, 120.0);
+        footer_label.y = 30.0;
+
+        let lines = group_into_lines(vec![marker, page_number, footer_label]);
+
+        assert!(lines.iter().all(|line| !line.text().contains("42")));
+        assert!(lines
+            .iter()
+            .any(|line| line.text().contains("Company report footer")));
+    }
+
+    #[test]
+    fn labeled_page_number_is_removed_in_a_short_document() {
+        let mut label = make_merge_item("Page", 25.0, 28.0);
+        label.y = 50.0;
+        let mut page_number = make_merge_item("42", 57.0, 12.0);
+        page_number.y = 50.0;
+
+        let lines = group_into_lines(vec![label, page_number]);
+
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text(), "Page");
+    }
+
+    #[test]
+    fn labeled_page_number_with_running_header_suffix_is_removed() {
+        let mut items = vec![
+            make_merge_item("Page", 25.0, 28.0),
+            make_merge_item("42", 57.0, 12.0),
+            make_merge_item("of", 73.0, 12.0),
+            make_merge_item("100", 89.0, 18.0),
+            make_merge_item("Report header", 111.0, 78.0),
+        ];
+        for item in &mut items {
+            item.y = 50.0;
+        }
+
+        let lines = group_into_lines(items);
+
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text(), "Report header");
+    }
+
+    #[test]
+    fn page_of_total_expression_is_removed_without_leaving_fragments() {
+        let mut items = vec![
+            make_merge_item("Page", 482.0, 27.0),
+            make_merge_item("1", 513.0, 6.0),
+            make_merge_item("of", 523.0, 10.0),
+            make_merge_item("15", 537.0, 12.0),
+        ];
+        for item in &mut items {
+            item.y = 46.0;
+        }
+
+        let lines = group_into_lines(items);
+
+        assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn document_folio_filter_survives_per_page_layout_splitting() {
+        let mut items = Vec::new();
+        for (page, value) in [(1, "42"), (2, "43"), (3, "44")] {
+            let mut label = make_merge_item("Page", 25.0, 28.0);
+            label.page = page;
+            label.y = 50.0;
+            let mut page_number = make_merge_item(value, 57.0, 12.0);
+            page_number.page = page;
+            page_number.y = 50.0;
+            items.extend([label, page_number]);
+        }
+
+        let filtered = filter_markdown_page_numbers(items, 3);
+        assert!(filtered
+            .iter()
+            .all(|item| !matches!(item.text.as_str(), "42" | "43" | "44")));
+        let mut lines = Vec::new();
+        for page in 1..=3 {
+            let page_items = filtered
+                .iter()
+                .filter(|item| item.page == page)
+                .cloned()
+                .collect();
+            lines.extend(group_prefiltered_items_into_lines(
+                page_items,
+                &HashMap::default(),
+                &HashSet::default(),
+                &HashMap::default(),
+            ));
+        }
+
+        assert_eq!(lines.len(), 3);
+        assert!(lines.iter().all(|line| line.text() == "Page"));
+    }
+
+    #[test]
+    fn numeric_only_page_edge_runs_do_not_contextualize_folios() {
+        let mut page_number = make_merge_item("42", 25.0, 12.0);
+        page_number.y = 50.0;
+        let mut long_number = make_merge_item("12345", 43.0, 30.0);
+        long_number.y = 50.0;
+
+        let lines = group_into_lines(vec![page_number, long_number]);
+
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text(), "12345");
+    }
+
+    #[test]
+    fn structured_and_dense_numeric_page_edge_runs_are_preserved() {
+        let mut list_marker = make_merge_item("11)", 25.0, 18.0);
+        list_marker.y = 50.0;
+        let mut chapter = make_merge_item("13", 47.0, 12.0);
+        chapter.y = 50.0;
+
+        let mut isbn_prefix = make_merge_item("9", 25.0, 6.0);
+        isbn_prefix.page = 2;
+        isbn_prefix.y = 50.0;
+        let mut isbn_mid = make_merge_item("780113", 35.0, 36.0);
+        isbn_mid.page = 2;
+        isbn_mid.y = 50.0;
+        let mut isbn_end = make_merge_item("227426", 75.0, 36.0);
+        isbn_end.page = 2;
+        isbn_end.y = 50.0;
+
+        let lines = group_into_lines(vec![list_marker, chapter, isbn_prefix, isbn_mid, isbn_end]);
+
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text(), "11) 13");
+        assert_eq!(lines[1].text(), "9 780113 227426");
+    }
+
+    #[test]
+    fn incrementing_numeric_body_column_is_not_treated_as_a_folio() {
+        let mut items = Vec::new();
+        for (page, value) in [(1, "13"), (2, "14"), (3, "15")] {
+            let mut row_number = make_merge_item(value, 72.0, 12.0);
+            row_number.page = page;
+            row_number.y = 730.0;
+            let mut name = make_merge_item("Person", 90.0, 42.0);
+            name.page = page;
+            name.y = 730.0;
+            items.extend([row_number, name]);
+        }
+
+        let lines = group_into_lines(items);
+
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].text(), "13 Person");
+        assert_eq!(lines[1].text(), "14 Person");
+        assert_eq!(lines[2].text(), "15 Person");
+    }
+
+    #[test]
+    fn advancing_number_in_repeated_deep_margin_footer_is_removed() {
+        let mut items = Vec::new();
+        for (page, value) in [(1, "2"), (2, "4"), (3, "6"), (4, "8")] {
+            let mut page_number = make_merge_item(value, 25.0, 12.0);
+            page_number.page = page;
+            page_number.y = 30.0;
+            let mut footer = make_merge_item("Company report footer", 41.0, 120.0);
+            footer.page = page;
+            footer.y = 30.0;
+            items.extend([page_number, footer]);
+        }
+
+        let lines = group_into_lines(items);
+
+        assert_eq!(lines.len(), 4);
+        assert!(lines
+            .iter()
+            .all(|line| line.text() == "Company report footer"));
+    }
+
+    #[test]
+    fn repeated_substantive_page_number_prose_is_preserved() {
+        let mut items = Vec::new();
+        for (page, value) in [(1, "42"), (2, "43"), (3, "44"), (4, "45")] {
+            let mut page_label = make_merge_item("Page", 25.0, 28.0);
+            page_label.page = page;
+            page_label.y = 30.0;
+            let mut number = make_merge_item(value, 57.0, 12.0);
+            number.page = page;
+            number.y = 30.0;
+            let mut explanation = make_merge_item("explains the result", 73.0, 108.0);
+            explanation.page = page;
+            explanation.y = 30.0;
+            items.extend([page_label, number, explanation]);
+        }
+
+        let lines = group_into_lines(items);
+
+        assert_eq!(lines.len(), 4);
+        for (line, value) in lines.iter().zip(["42", "43", "44", "45"]) {
+            assert_eq!(line.text(), format!("Page {value} explains the result"));
+        }
+    }
+
+    #[test]
+    fn numeric_candidates_do_not_bridge_lexical_context() {
+        let mut report = make_merge_item("Report", 25.0, 40.0);
+        report.y = 30.0;
+        let mut year = make_merge_item("2026", 69.0, 24.0);
+        year.y = 30.0;
+        let mut folio = make_merge_item("42", 97.0, 12.0);
+        folio.y = 30.0;
+
+        let lines = group_into_lines(vec![report, year, folio]);
+
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text(), "Report 2026");
+    }
+
+    #[test]
+    fn centered_folio_delimiters_are_removed_with_the_number() {
+        let mut left = make_merge_item("-", 270.0, 6.0);
+        left.y = 30.0;
+        let mut number = make_merge_item("42", 280.0, 12.0);
+        number.y = 30.0;
+        let mut right = make_merge_item("-", 296.0, 6.0);
+        right.y = 30.0;
+
+        let lines = group_into_lines(vec![left, number, right]);
+
+        assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn centered_delimiters_inside_substantive_text_are_preserved() {
+        let mut items = vec![
+            make_merge_item("Result", 240.0, 36.0),
+            make_merge_item("-", 280.0, 6.0),
+            make_merge_item("42", 290.0, 12.0),
+            make_merge_item("-", 306.0, 6.0),
+            make_merge_item("approved", 316.0, 48.0),
+        ];
+        for item in &mut items {
+            item.y = 30.0;
+        }
+
+        let lines = group_into_lines(items);
+
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text(), "Result-42-approved");
+    }
+
+    #[test]
+    fn changing_year_in_repeated_deep_margin_header_is_preserved() {
+        let mut items = Vec::new();
+        for (page, year) in [(1, "2020"), (2, "2021"), (3, "2022"), (4, "2023")] {
+            let mut year = make_merge_item(year, 25.0, 24.0);
+            year.page = page;
+            year.y = 780.0;
+            let mut header = make_merge_item("Annual report", 53.0, 78.0);
+            header.page = page;
+            header.y = 780.0;
+            items.extend([year, header]);
+        }
+
+        let lines = group_into_lines(items);
+
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0].text(), "2020 Annual report");
+        assert_eq!(lines[3].text(), "2023 Annual report");
+    }
+
+    #[test]
+    fn sparse_repeated_margin_numbers_do_not_meet_the_folio_evidence_floor() {
+        let mut items = Vec::new();
+        for page in 1..=4 {
+            if page <= 2 {
+                let value = if page == 1 { "2" } else { "4" };
+                let mut number = make_merge_item(value, 25.0, 12.0);
+                number.page = page;
+                number.y = 30.0;
+                let mut footer = make_merge_item("Company report footer", 41.0, 120.0);
+                footer.page = page;
+                footer.y = 30.0;
+                items.extend([number, footer]);
+            } else {
+                let mut body = make_merge_item("Body text", 72.0, 54.0);
+                body.page = page;
+                body.y = 400.0;
+                items.push(body);
+            }
+        }
+
+        let lines = group_into_lines(items);
+
+        assert!(lines
+            .iter()
+            .any(|line| line.text() == "2 Company report footer"));
+        assert!(lines
+            .iter()
+            .any(|line| line.text() == "4 Company report footer"));
+    }
+
+    #[test]
+    fn sparse_document_pages_count_toward_repeated_folio_coverage() {
+        let mut items = Vec::new();
+        for (page, value) in [(1, "1"), (10, "10"), (19, "19"), (28, "28")] {
+            let mut number = make_merge_item(value, 25.0, 12.0);
+            number.page = page;
+            number.y = 30.0;
+            let mut footer = make_merge_item("Company report footer", 41.0, 120.0);
+            footer.page = page;
+            footer.y = 30.0;
+            items.extend([number, footer]);
+        }
+
+        let lines = group_into_lines(items);
+
+        assert!(lines
+            .iter()
+            .any(|line| line.text() == "1 Company report footer"));
+        assert!(lines
+            .iter()
+            .any(|line| line.text() == "28 Company report footer"));
+    }
+
+    #[test]
+    fn trailing_blank_pages_count_toward_repeated_folio_coverage() {
+        let mut items = Vec::new();
+        for (page, value) in [(1, "1"), (2, "2"), (3, "3"), (4, "4")] {
+            let mut number = make_merge_item(value, 25.0, 12.0);
+            number.page = page;
+            number.y = 30.0;
+            let mut footer = make_merge_item("Company report footer", 41.0, 120.0);
+            footer.page = page;
+            footer.y = 30.0;
+            items.extend([number, footer]);
+        }
+
+        let filtered = filter_markdown_page_numbers(items, 20);
+
+        assert!(filtered.iter().any(|item| item.text == "1"));
+        assert!(filtered.iter().any(|item| item.text == "4"));
+    }
+
+    #[test]
+    fn prefiltered_contextual_number_survives_layout_partitioning() {
+        let mut items = vec![
+            make_merge_item("Total", 100.0, 30.0),
+            make_merge_item("730", 136.0, 18.0),
+            make_merge_item("seats", 160.0, 30.0),
+        ];
+        for item in &mut items {
+            item.y = 780.0;
+        }
+
+        let filtered = filter_markdown_page_numbers(items, 1);
+        let partitioned_number: Vec<TextItem> = filtered
+            .into_iter()
+            .filter(|item| item.text == "730")
+            .collect();
+        let lines = group_prefiltered_items_into_lines(
+            partitioned_number,
+            &HashMap::default(),
+            &HashSet::default(),
+            &HashMap::default(),
+        );
+
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text(), "730");
+    }
+
+    #[test]
+    fn numeric_only_partition_does_not_define_columns() {
+        let mut items = Vec::new();
+        for row in 0..20 {
+            let y = 90.0 - row as f32 * 4.0;
+            let mut left = make_merge_item(&(row + 1).to_string(), 50.0, 20.0);
+            left.y = y;
+            let mut right = make_merge_item(&(row + 101).to_string(), 350.0, 20.0);
+            right.y = y;
+            items.extend([left, right]);
+        }
+        assert_eq!(detect_columns(&items, 1, false).len(), 2);
+
+        let lines = group_prefiltered_items_into_lines(
+            items,
+            &HashMap::default(),
+            &HashSet::default(),
+            &HashMap::default(),
+        );
+
+        assert_eq!(lines.len(), 20);
+        assert!(lines.iter().all(|line| line.items.len() == 2));
+    }
+
+    #[test]
+    fn separated_content_is_not_treated_as_a_spread_folio_pair() {
+        let mut value = make_merge_item("12", 100.0, 12.0);
+        value.y = 30.0;
+        let mut label = make_merge_item("Total", 116.0, 30.0);
+        label.y = 30.0;
+        let mut unrelated_number = make_merge_item("13", 300.0, 12.0);
+        unrelated_number.y = 30.0;
+
+        let lines = group_into_lines(vec![value, label, unrelated_number]);
+
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text(), "12 Total");
+    }
+
+    #[test]
+    fn repeated_folio_uses_the_full_page_edge_band() {
+        let mut items = Vec::new();
+        for (page, value) in [(1, "2"), (2, "4"), (3, "6"), (4, "8")] {
+            let mut page_number = make_merge_item(value, 25.0, 12.0);
+            page_number.page = page;
+            page_number.y = 80.0;
+            let mut footer = make_merge_item("Company report footer", 41.0, 120.0);
+            footer.page = page;
+            footer.y = 80.0;
+            items.extend([page_number, footer]);
+        }
+
+        let lines = group_into_lines(items);
+
+        assert_eq!(lines.len(), 4);
+        assert!(lines
+            .iter()
+            .all(|line| line.text() == "Company report footer"));
+    }
+
+    #[test]
+    fn contextual_folio_on_facing_page_spread_is_removed() {
+        let mut marker = make_merge_item("•", 19.0, 6.0);
+        marker.y = 30.0;
+        let mut left_folio = make_merge_item("326", 35.0, 17.0);
+        left_folio.y = 30.0;
+        let mut footer = make_merge_item("Company report footer", 61.0, 120.0);
+        footer.y = 30.0;
+        let mut right_folio = make_merge_item("327", 1148.0, 17.0);
+        right_folio.y = 30.0;
+
+        let lines = group_into_lines(vec![marker, left_folio, footer, right_folio]);
+
+        assert!(lines
+            .iter()
+            .all(|line| !line.text().contains("326") && !line.text().contains("327")));
+        assert!(lines
+            .iter()
+            .any(|line| line.text().contains("Company report footer")));
+    }
+
+    #[test]
+    fn contextual_folios_alternating_across_pages_are_removed() {
+        let headers = [
+            "Letter to shareholders",
+            "Corporate governance report",
+            "Business environment overview",
+            "Consolidated financial statements",
+        ];
+        let mut items = Vec::new();
+        for page in 1..=8 {
+            let mut body = make_merge_item("Body text", 50.0, 500.0);
+            body.page = page;
+            body.y = 400.0;
+            items.push(body);
+
+            let mut folio = make_merge_item(&(page + 22).to_string(), 0.0, 14.0);
+            folio.page = page;
+            folio.y = 780.0;
+            if page % 2 == 0 {
+                folio.x = 50.0;
+                items.push(folio);
+            } else {
+                let mut header = make_merge_item(headers[(page / 2) as usize], 350.0, 180.0);
+                header.page = page;
+                header.y = 780.0;
+                folio.x = 536.0;
+                items.extend([header, folio]);
+            }
+        }
+
+        let filtered = filter_markdown_page_numbers(items, 8);
+
+        assert!(filtered.iter().all(|item| {
+            !matches!(
+                item.text.as_str(),
+                "23" | "24" | "25" | "26" | "27" | "28" | "29" | "30"
+            )
+        }));
+        assert!(headers
+            .iter()
+            .all(|header| filtered.iter().any(|item| item.text == *header)));
+    }
+
+    #[test]
+    fn one_isolated_neighbor_does_not_remove_contextual_number() {
+        let mut body_one = make_merge_item("Body text", 50.0, 500.0);
+        body_one.y = 400.0;
+        let mut label = make_merge_item("Report", 450.0, 70.0);
+        label.y = 780.0;
+        let mut contextual = make_merge_item("1", 526.0, 7.0);
+        contextual.y = 780.0;
+
+        let mut body_two = body_one.clone();
+        body_two.page = 2;
+        let mut isolated = make_merge_item("2", 50.0, 7.0);
+        isolated.page = 2;
+        isolated.y = 780.0;
+
+        let filtered =
+            filter_markdown_page_numbers(vec![body_one, label, contextual, body_two, isolated], 2);
+
+        assert!(filtered.iter().any(|item| item.text == "Report"));
+        assert!(filtered.iter().any(|item| item.text == "1"));
+        assert!(filtered.iter().all(|item| item.text != "2"));
+    }
+
+    #[test]
+    fn narrow_content_span_does_not_establish_adjacent_page_edges() {
+        let mut body_one = make_merge_item("Body text", 100.0, 120.0);
+        body_one.y = 400.0;
+        let mut label = make_merge_item("Report", 170.0, 60.0);
+        label.y = 780.0;
+        let mut contextual = make_merge_item("1", 235.0, 7.0);
+        contextual.y = 780.0;
+
+        let mut body_two = body_one.clone();
+        body_two.page = 2;
+        let mut isolated_two = make_merge_item("2", 100.0, 7.0);
+        isolated_two.page = 2;
+        isolated_two.y = 780.0;
+
+        let mut body_four = body_one.clone();
+        body_four.page = 4;
+        let mut isolated_four = make_merge_item("4", 100.0, 7.0);
+        isolated_four.page = 4;
+        isolated_four.y = 780.0;
+
+        let filtered = filter_markdown_page_numbers(
+            vec![
+                body_one,
+                label,
+                contextual,
+                body_two,
+                isolated_two,
+                body_four,
+                isolated_four,
+            ],
+            4,
+        );
+
+        assert!(filtered.iter().any(|item| item.text == "Report"));
+        assert!(filtered.iter().any(|item| item.text == "1"));
+    }
+
+    #[test]
+    fn same_edge_number_on_an_adjacent_page_is_not_folio_evidence() {
+        let mut body_one = make_merge_item("Body text", 50.0, 500.0);
+        body_one.y = 400.0;
+        let mut isolated = make_merge_item("42", 50.0, 14.0);
+        isolated.y = 780.0;
+
+        let mut body_two = body_one.clone();
+        body_two.page = 2;
+        let mut contextual = make_merge_item("43", 50.0, 14.0);
+        contextual.page = 2;
+        contextual.y = 780.0;
+        let mut label = make_merge_item("cases reviewed", 70.0, 90.0);
+        label.page = 2;
+        label.y = 780.0;
+
+        let filtered =
+            filter_markdown_page_numbers(vec![body_one, isolated, body_two, contextual, label], 2);
+
+        assert!(filtered.iter().any(|item| item.text == "43"));
+        assert!(filtered.iter().any(|item| item.text == "cases reviewed"));
+    }
+
+    #[test]
+    fn constant_number_in_repeated_deep_margin_header_is_preserved() {
+        let mut items = Vec::new();
+        for page in 1..=4 {
+            let mut year = make_merge_item("2026", 25.0, 24.0);
+            year.page = page;
+            year.y = 780.0;
+            let mut header = make_merge_item("Annual report", 53.0, 78.0);
+            header.page = page;
+            header.y = 780.0;
+            items.extend([year, header]);
+        }
+
+        let lines = group_into_lines(items);
+
+        assert_eq!(lines.len(), 4);
+        assert!(lines.iter().all(|line| line.text() == "2026 Annual report"));
+    }
+
+    #[test]
+    fn page_number_prefix_does_not_remove_substantive_text_during_layout() {
+        let mut items = vec![
+            make_merge_item("Page", 25.0, 28.0),
+            make_merge_item("42", 57.0, 12.0),
+            make_merge_item("explains", 73.0, 44.0),
+            make_merge_item("the result", 121.0, 55.0),
+        ];
+        for item in &mut items {
+            item.y = 50.0;
+        }
+
+        let lines = group_into_lines(items);
+
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text(), "Page 42 explains the result");
+    }
+
+    #[test]
+    fn repeated_page_number_prefix_with_substantive_text_is_preserved_during_layout() {
+        let mut items = Vec::new();
+        for (page, value, chapter) in [(1, "42", "Chapter 1"), (2, "43", "Chapter 2")] {
+            let mut label = make_merge_item("Page", 25.0, 28.0);
+            label.page = page;
+            label.y = 50.0;
+            let mut page_number = make_merge_item(value, 57.0, 12.0);
+            page_number.page = page;
+            page_number.y = 50.0;
+            let mut suffix = make_merge_item(chapter, 73.0, 58.0);
+            suffix.page = page;
+            suffix.y = 50.0;
+            items.extend([label, page_number, suffix]);
+        }
+
+        let lines = group_into_lines(items);
+
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text(), "Page 42 Chapter 1");
+        assert_eq!(lines[1].text(), "Page 43 Chapter 2");
+    }
+
+    #[test]
+    fn page_number_phrase_in_the_page_body_is_preserved() {
+        let items = vec![
+            make_merge_item("Page", 25.0, 28.0),
+            make_merge_item("42", 57.0, 12.0),
+        ];
+
+        let lines = group_into_lines(items);
+
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text(), "Page 42");
+    }
+
+    #[test]
+    fn short_numeric_context_near_page_edge_is_preserved() {
+        let mut chapter = make_merge_item("Chapter", 100.0, 45.0);
+        chapter.y = 760.0;
+        let mut chapter_number = make_merge_item("1", 151.0, 6.0);
+        chapter_number.y = 760.0;
+
+        let chapter_lines = group_into_lines(vec![chapter, chapter_number]);
+        assert_eq!(chapter_lines.len(), 1);
+        assert_eq!(chapter_lines[0].text(), "Chapter 1");
+
+        let mut year = make_merge_item("2026", 100.0, 24.0);
+        year.y = 760.0;
+        let mut report = make_merge_item("Report", 130.0, 36.0);
+        report.y = 760.0;
+
+        let report_lines = group_into_lines(vec![year, report]);
+        assert_eq!(report_lines.len(), 1);
+        assert_eq!(report_lines[0].text(), "2026 Report");
+
+        let mut chapter = make_merge_item("Chapter", 100.0, 45.0);
+        chapter.y = 760.0;
+        let mut chapter_number = make_merge_item("1", 151.0, 6.0);
+        chapter_number.y = 760.0;
+        let mut edition_year = make_merge_item("2026", 163.0, 24.0);
+        edition_year.y = 760.0;
+
+        let chained_lines = group_into_lines(vec![chapter, chapter_number, edition_year]);
+        assert_eq!(chained_lines.len(), 1);
+        assert_eq!(chained_lines[0].text(), "Chapter 1 2026");
+    }
+
+    #[test]
+    fn test_bold_italic_detection() {
+        // Test bold detection
+        assert!(is_bold_font("Arial-Bold"));
+        assert!(is_bold_font("TimesNewRoman-Bold"));
+        assert!(is_bold_font("Helvetica-BoldOblique"));
+        assert!(is_bold_font("ABCDEF+ArialMT-Bold"));
+        assert!(is_bold_font("NotoSans-Black"));
+        assert!(is_bold_font("Roboto-SemiBold"));
+        assert!(!is_bold_font("Arial"));
+        assert!(!is_bold_font("TimesNewRoman-Italic"));
+
+        // Test italic detection
+        assert!(is_italic_font("Arial-Italic"));
+        assert!(is_italic_font("TimesNewRoman-Italic"));
+        assert!(is_italic_font("Helvetica-Oblique"));
+        assert!(is_italic_font("ABCDEF+ArialMT-Italic"));
+        assert!(is_italic_font("Helvetica-BoldOblique"));
+        assert!(!is_italic_font("Arial"));
+        assert!(!is_italic_font("TimesNewRoman-Bold"));
+
+        // Test bold-italic detection
+        assert!(is_bold_font("Arial-BoldItalic"));
+        assert!(is_italic_font("Arial-BoldItalic"));
+        assert!(is_bold_font("Helvetica-BoldOblique"));
+        assert!(is_italic_font("Helvetica-BoldOblique"));
+    }
+
+    #[test]
+    fn test_word_level_items_get_spaces() {
+        // Simulate CID font per-word items touching with gap=0
+        let items = vec![
+            TextItem {
+                text: "the".into(),
+                x: 100.0,
+                y: 500.0,
+                width: 19.5,
+                height: 12.0,
+                font: "C2_0".into(),
+                font_tag: String::new(),
+                legacy_symbol_rewrite: false,
+                font_size: 12.0,
+                page: 1,
+                is_bold: false,
+                is_italic: false,
+                font_weight: None,
+                bold_source: None,
+                fixed_pitch: None,
+                fill_color: None,
+                stroke_color: None,
+                render_mode: None,
+                is_underline: false,
+                is_strikeout: false,
+                layout_strikeout: false,
+                rotation: 0.0,
+                advance_known: true,
+                item_type: ItemType::Text,
+                mcid: None,
+                baseline_shift: 0.0,
+            },
+            TextItem {
+                text: "Prague".into(),
+                x: 119.5,
+                y: 500.0,
+                width: 42.0,
+                height: 12.0,
+                font: "C2_0".into(),
+                font_tag: String::new(),
+                legacy_symbol_rewrite: false,
+                font_size: 12.0,
+                page: 1,
+                is_bold: false,
+                is_italic: false,
+                font_weight: None,
+                bold_source: None,
+                fixed_pitch: None,
+                fill_color: None,
+                stroke_color: None,
+                render_mode: None,
+                is_underline: false,
+                is_strikeout: false,
+                layout_strikeout: false,
+                rotation: 0.0,
+                advance_known: true,
+                item_type: ItemType::Text,
+                mcid: None,
+                baseline_shift: 0.0,
+            },
+            TextItem {
+                text: "Rules".into(),
+                x: 161.5,
+                y: 500.0,
+                width: 35.0,
+                height: 12.0,
+                font: "C2_0".into(),
+                font_tag: String::new(),
+                legacy_symbol_rewrite: false,
+                font_size: 12.0,
+                page: 1,
+                is_bold: false,
+                is_italic: false,
+                font_weight: None,
+                bold_source: None,
+                fixed_pitch: None,
+                fill_color: None,
+                stroke_color: None,
+                render_mode: None,
+                is_underline: false,
+                is_strikeout: false,
+                layout_strikeout: false,
+                rotation: 0.0,
+                advance_known: true,
+                item_type: ItemType::Text,
+                mcid: None,
+                baseline_shift: 0.0,
+            },
+        ];
+
+        let lines = group_into_lines(items);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text(), "the Prague Rules");
+    }
+
+    #[test]
+    fn test_single_char_items_still_join() {
+        // Per-glyph positioning: single chars should join into words
+        let items = vec![
+            TextItem {
+                text: "N".into(),
+                x: 100.0,
+                y: 500.0,
+                width: 8.0,
+                height: 12.0,
+                font: "F1".into(),
+                font_tag: String::new(),
+                legacy_symbol_rewrite: false,
+                font_size: 12.0,
+                page: 1,
+                is_bold: false,
+                is_italic: false,
+                font_weight: None,
+                bold_source: None,
+                fixed_pitch: None,
+                fill_color: None,
+                stroke_color: None,
+                render_mode: None,
+                is_underline: false,
+                is_strikeout: false,
+                layout_strikeout: false,
+                rotation: 0.0,
+                advance_known: true,
+                item_type: ItemType::Text,
+                mcid: None,
+                baseline_shift: 0.0,
+            },
+            TextItem {
+                text: "A".into(),
+                x: 108.0,
+                y: 500.0,
+                width: 8.0,
+                height: 12.0,
+                font: "F1".into(),
+                font_tag: String::new(),
+                legacy_symbol_rewrite: false,
+                font_size: 12.0,
+                page: 1,
+                is_bold: false,
+                is_italic: false,
+                font_weight: None,
+                bold_source: None,
+                fixed_pitch: None,
+                fill_color: None,
+                stroke_color: None,
+                render_mode: None,
+                is_underline: false,
+                is_strikeout: false,
+                layout_strikeout: false,
+                rotation: 0.0,
+                advance_known: true,
+                item_type: ItemType::Text,
+                mcid: None,
+                baseline_shift: 0.0,
+            },
+            TextItem {
+                text: "V".into(),
+                x: 116.0,
+                y: 500.0,
+                width: 8.0,
+                height: 12.0,
+                font: "F1".into(),
+                font_tag: String::new(),
+                legacy_symbol_rewrite: false,
+                font_size: 12.0,
+                page: 1,
+                is_bold: false,
+                is_italic: false,
+                font_weight: None,
+                bold_source: None,
+                fixed_pitch: None,
+                fill_color: None,
+                stroke_color: None,
+                render_mode: None,
+                is_underline: false,
+                is_strikeout: false,
+                layout_strikeout: false,
+                rotation: 0.0,
+                advance_known: true,
+                item_type: ItemType::Text,
+                mcid: None,
+                baseline_shift: 0.0,
+            },
+        ];
+
+        let lines = group_into_lines(items);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text(), "NAV");
+    }
+
+    #[test]
+    fn test_per_glyph_word_boundaries() {
+        // Per-character PDF rendering (e.g. SEC filings): each glyph is a
+        // separate TextItem. Intra-word gaps are ≈ 0, word gaps ≈ 2.0 at
+        // font_size 13.3 (ratio 0.15). Must detect word boundaries correctly.
+        fn char_item(ch: &str, x: f32, width: f32) -> TextItem {
+            TextItem {
+                text: ch.into(),
+                x,
+                y: 719.3,
+                width,
+                height: 13.3,
+                font: "F4".into(),
+                font_tag: String::new(),
+                legacy_symbol_rewrite: false,
+                font_size: 13.3,
+                page: 1,
+                is_bold: true,
+                is_italic: false,
+                font_weight: None,
+                bold_source: Some(crate::types::BoldSource::FontName),
+                fixed_pitch: None,
+                fill_color: None,
+                stroke_color: None,
+                render_mode: None,
+                is_underline: false,
+                is_strikeout: false,
+                layout_strikeout: false,
+                rotation: 0.0,
+                advance_known: true,
+                item_type: ItemType::Text,
+                mcid: None,
+                baseline_shift: 0.0,
+            }
+        }
+
+        // "Item 2" — gap of 2.0 between 'm' and '2' at font_size 13.3
+        let items = vec![
+            char_item("I", 24.3, 3.1),
+            char_item("t", 27.5, 2.7),
+            char_item("e", 30.1, 3.5),
+            char_item("m", 33.7, 6.7),
+            char_item("2", 42.3, 4.0), // gap = 42.3 - 40.4 = 1.9
+        ];
+
+        let lines = group_into_lines(items);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text(), "Item 2");
+    }
+
+    #[test]
+    fn test_per_glyph_words_not_merged() {
+        // Verify multiple words from per-character rendering get spaces between them
+        fn char_item(ch: &str, x: f32, width: f32) -> TextItem {
+            TextItem {
+                text: ch.into(),
+                x,
+                y: 705.5,
+                width,
+                height: 13.3,
+                font: "F5".into(),
+                font_tag: String::new(),
+                legacy_symbol_rewrite: false,
+                font_size: 13.3,
+                page: 1,
+                is_bold: false,
+                is_italic: false,
+                font_weight: None,
+                bold_source: None,
+                fixed_pitch: None,
+                fill_color: None,
+                stroke_color: None,
+                render_mode: None,
+                is_underline: false,
+                is_strikeout: false,
+                layout_strikeout: false,
+                rotation: 0.0,
+                advance_known: true,
+                item_type: ItemType::Text,
+                mcid: None,
+                baseline_shift: 0.0,
+            }
+        }
+
+        // "of the" — three words, each with ~2px word gaps
+        let items = vec![
+            char_item("o", 100.0, 4.0),
+            char_item("f", 104.0, 2.7),
+            // word gap: 108.7 → 110.7 (gap = 4.0)
+            char_item("t", 110.7, 2.7),
+            char_item("h", 113.4, 4.4),
+            char_item("e", 117.8, 3.5),
+        ];
+
+        let lines = group_into_lines(items);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text(), "of the");
+    }
+
+    #[test]
+    fn test_cjk_items_join_without_spaces() {
+        // Japanese text items touching at gap=0 should join without spaces
+        let items = vec![
+            TextItem {
+                text: "である".into(),
+                x: 100.0,
+                y: 500.0,
+                width: 24.0,
+                height: 12.0,
+                font: "C2_0".into(),
+                font_tag: String::new(),
+                legacy_symbol_rewrite: false,
+                font_size: 12.0,
+                page: 1,
+                is_bold: false,
+                is_italic: false,
+                font_weight: None,
+                bold_source: None,
+                fixed_pitch: None,
+                fill_color: None,
+                stroke_color: None,
+                render_mode: None,
+                is_underline: false,
+                is_strikeout: false,
+                layout_strikeout: false,
+                rotation: 0.0,
+                advance_known: true,
+                item_type: ItemType::Text,
+                mcid: None,
+                baseline_shift: 0.0,
+            },
+            TextItem {
+                text: "履行義務".into(),
+                x: 124.0,
+                y: 500.0,
+                width: 32.0,
+                height: 12.0,
+                font: "C2_0".into(),
+                font_tag: String::new(),
+                legacy_symbol_rewrite: false,
+                font_size: 12.0,
+                page: 1,
+                is_bold: false,
+                is_italic: false,
+                font_weight: None,
+                bold_source: None,
+                fixed_pitch: None,
+                fill_color: None,
+                stroke_color: None,
+                render_mode: None,
+                is_underline: false,
+                is_strikeout: false,
+                layout_strikeout: false,
+                rotation: 0.0,
+                advance_known: true,
+                item_type: ItemType::Text,
+                mcid: None,
+                baseline_shift: 0.0,
+            },
+            TextItem {
+                text: "を識別す".into(),
+                x: 156.0,
+                y: 500.0,
+                width: 32.0,
+                height: 12.0,
+                font: "C2_0".into(),
+                font_tag: String::new(),
+                legacy_symbol_rewrite: false,
+                font_size: 12.0,
+                page: 1,
+                is_bold: false,
+                is_italic: false,
+                font_weight: None,
+                bold_source: None,
+                fixed_pitch: None,
+                fill_color: None,
+                stroke_color: None,
+                render_mode: None,
+                is_underline: false,
+                is_strikeout: false,
+                layout_strikeout: false,
+                rotation: 0.0,
+                advance_known: true,
+                item_type: ItemType::Text,
+                mcid: None,
+                baseline_shift: 0.0,
+            },
+        ];
+
+        let lines = group_into_lines(items);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].text(), "である履行義務を識別す");
+    }
+
+    fn make_item(text: &str, x: f32, y: f32, width: f32) -> TextItem {
+        TextItem {
+            text: text.into(),
+            x,
+            y,
+            width,
+            height: 12.0,
+            font: "F1".into(),
+            font_tag: String::new(),
+            legacy_symbol_rewrite: false,
+            font_size: 12.0,
+            page: 1,
+            is_bold: false,
+            is_italic: false,
+            font_weight: None,
+            bold_source: None,
+            fixed_pitch: None,
+            fill_color: None,
+            stroke_color: None,
+            render_mode: None,
+            is_underline: false,
+            is_strikeout: false,
+            layout_strikeout: false,
+            rotation: 0.0,
+            advance_known: true,
+            item_type: ItemType::Text,
+            mcid: None,
+            baseline_shift: 0.0,
+        }
+    }
+
+    #[test]
+    fn test_detect_two_columns() {
+        let mut items = Vec::new();
+        // Left column at x=72, right column at x=350, gutter ~278-350
+        for i in 0..30 {
+            let y = 700.0 - (i as f32) * 14.0;
+            items.push(make_item("Left text here", 72.0, y, 200.0));
+            items.push(make_item("Right text here", 350.0, y, 200.0));
+        }
+        let cols = detect_columns(&items, 1, false);
+        assert_eq!(cols.len(), 2, "Expected 2 columns, got {:?}", cols);
+        assert!(cols[0].x_min < cols[1].x_min);
+    }
+
+    #[test]
+    fn test_detect_three_columns() {
+        let mut items = Vec::new();
+        // Three columns at x=50, x=220, x=390
+        for i in 0..30 {
+            let y = 700.0 - (i as f32) * 14.0;
+            items.push(make_item("Col one", 50.0, y, 140.0));
+            items.push(make_item("Col two", 220.0, y, 140.0));
+            items.push(make_item("Col three", 390.0, y, 140.0));
+        }
+        let cols = detect_columns(&items, 1, false);
+        assert_eq!(cols.len(), 3, "Expected 3 columns, got {:?}", cols);
+    }
+
+    #[test]
+    fn test_width_bleed_tolerance() {
+        let mut items = Vec::new();
+        // Two columns with a clear gutter
+        for i in 0..30 {
+            let y = 700.0 - (i as f32) * 14.0;
+            items.push(make_item("Left text", 72.0, y, 200.0));
+            items.push(make_item("Right text", 350.0, y, 200.0));
+        }
+        // Add a few items that bleed across the gutter
+        for i in 0..3 {
+            let y = 700.0 - (i as f32) * 14.0;
+            items.push(make_item("wide", 72.0, y, 320.0));
+        }
+        let cols = detect_columns(&items, 1, false);
+        assert!(
+            cols.len() >= 2,
+            "Width bleed should not prevent column detection, got {:?}",
+            cols
+        );
+    }
+
+    #[test]
+    fn test_single_column_no_false_split() {
+        let mut items = Vec::new();
+        // Single column: items spanning full width
+        for i in 0..30 {
+            let y = 700.0 - (i as f32) * 14.0;
+            items.push(make_item(
+                "This is a full-width paragraph of text",
+                72.0,
+                y,
+                468.0,
+            ));
+        }
+        let cols = detect_columns(&items, 1, false);
+        assert!(
+            cols.len() <= 1,
+            "Full-width text should not be split into columns, got {:?}",
+            cols
+        );
+    }
+
+    #[test]
     fn test_is_rtl_char() {
         // Hebrew alef
         assert!(is_rtl_char('\u{05D0}'));
@@ -2774,6 +4479,138 @@ mod tests {
     }
 
     #[test]
+    fn test_rtl_line_sorting() {
+        let mut items = vec![
+            TextItem {
+                text: "\u{05D0}".into(), // alef at x=100
+                x: 100.0,
+                y: 700.0,
+                width: 10.0,
+                height: 12.0,
+                font: "F1".into(),
+                font_tag: String::new(),
+                legacy_symbol_rewrite: false,
+                font_size: 12.0,
+                page: 1,
+                is_bold: false,
+                is_italic: false,
+                font_weight: None,
+                bold_source: None,
+                fixed_pitch: None,
+                fill_color: None,
+                stroke_color: None,
+                render_mode: None,
+                is_underline: false,
+                is_strikeout: false,
+                layout_strikeout: false,
+                rotation: 0.0,
+                advance_known: true,
+                item_type: ItemType::Text,
+                mcid: None,
+                baseline_shift: 0.0,
+            },
+            TextItem {
+                text: "\u{05D1}".into(), // bet at x=200 (rightmost)
+                x: 200.0,
+                y: 700.0,
+                width: 10.0,
+                height: 12.0,
+                font: "F1".into(),
+                font_tag: String::new(),
+                legacy_symbol_rewrite: false,
+                font_size: 12.0,
+                page: 1,
+                is_bold: false,
+                is_italic: false,
+                font_weight: None,
+                bold_source: None,
+                fixed_pitch: None,
+                fill_color: None,
+                stroke_color: None,
+                render_mode: None,
+                is_underline: false,
+                is_strikeout: false,
+                layout_strikeout: false,
+                rotation: 0.0,
+                advance_known: true,
+                item_type: ItemType::Text,
+                mcid: None,
+                baseline_shift: 0.0,
+            },
+        ];
+        sort_line_items(&mut items, false);
+        // RTL: rightmost (higher X) comes first
+        assert_eq!(items[0].x, 200.0);
+        assert_eq!(items[1].x, 100.0);
+    }
+
+    #[test]
+    fn test_ltr_unaffected() {
+        let mut items = vec![
+            TextItem {
+                text: "Hello".into(),
+                x: 100.0,
+                y: 700.0,
+                width: 50.0,
+                height: 12.0,
+                font: "F1".into(),
+                font_tag: String::new(),
+                legacy_symbol_rewrite: false,
+                font_size: 12.0,
+                page: 1,
+                is_bold: false,
+                is_italic: false,
+                font_weight: None,
+                bold_source: None,
+                fixed_pitch: None,
+                fill_color: None,
+                stroke_color: None,
+                render_mode: None,
+                is_underline: false,
+                is_strikeout: false,
+                layout_strikeout: false,
+                rotation: 0.0,
+                advance_known: true,
+                item_type: ItemType::Text,
+                mcid: None,
+                baseline_shift: 0.0,
+            },
+            TextItem {
+                text: "World".into(),
+                x: 200.0,
+                y: 700.0,
+                width: 50.0,
+                height: 12.0,
+                font: "F1".into(),
+                font_tag: String::new(),
+                legacy_symbol_rewrite: false,
+                font_size: 12.0,
+                page: 1,
+                is_bold: false,
+                is_italic: false,
+                font_weight: None,
+                bold_source: None,
+                fixed_pitch: None,
+                fill_color: None,
+                stroke_color: None,
+                render_mode: None,
+                is_underline: false,
+                is_strikeout: false,
+                layout_strikeout: false,
+                rotation: 0.0,
+                advance_known: true,
+                item_type: ItemType::Text,
+                mcid: None,
+                baseline_shift: 0.0,
+            },
+        ];
+        sort_line_items(&mut items, false);
+        // LTR: leftmost comes first
+        assert_eq!(items[0].x, 100.0);
+        assert_eq!(items[1].x, 200.0);
+    }
+
+    #[test]
     fn test_hangul_is_cjk() {
         // Hangul Jamo
         assert!(is_cjk_char('\u{1100}'));
@@ -2783,6 +4620,179 @@ mod tests {
         assert!(is_cjk_char('\u{AC00}'));
         // Latin is not CJK
         assert!(!is_cjk_char('A'));
+    }
+
+    #[test]
+    fn test_newspaper_layout_detection() {
+        // Two dense columns (>15 lines each) with matching Y positions → newspaper
+        let make_line = |y: f32, x: f32, page: u32| TextLine {
+            y,
+            page,
+            adaptive_threshold: 0.10,
+            items: vec![TextItem {
+                text: "text".into(),
+                x,
+                y,
+                width: 100.0,
+                height: 12.0,
+                font: "F1".into(),
+                font_tag: String::new(),
+                legacy_symbol_rewrite: false,
+                font_size: 12.0,
+                page,
+                is_bold: false,
+                is_italic: false,
+                font_weight: None,
+                bold_source: None,
+                fixed_pitch: None,
+                fill_color: None,
+                stroke_color: None,
+                render_mode: None,
+                is_underline: false,
+                is_strikeout: false,
+                layout_strikeout: false,
+                rotation: 0.0,
+                advance_known: true,
+                item_type: ItemType::Text,
+                mcid: None,
+                baseline_shift: 0.0,
+            }],
+        };
+
+        let col1: Vec<TextLine> = (0..20)
+            .map(|i| make_line(700.0 - i as f32 * 14.0, 50.0, 1))
+            .collect();
+        let col2: Vec<TextLine> = (0..20)
+            .map(|i| make_line(700.0 - i as f32 * 14.0, 350.0, 1))
+            .collect();
+
+        let cols = vec![
+            ColumnRegion {
+                x_min: 0.0,
+                x_max: 300.0,
+            },
+            ColumnRegion {
+                x_min: 300.0,
+                x_max: 600.0,
+            },
+        ];
+        assert!(is_newspaper_layout(&[col1, col2], &cols));
+    }
+
+    #[test]
+    fn test_newspaper_layout_misaligned_baselines() {
+        // Two dense balanced columns with non-aligned Y positions (e.g. government gazettes
+        // where columns are independently typeset) → should still be newspaper
+        let make_line = |y: f32, x: f32, page: u32| TextLine {
+            y,
+            page,
+            adaptive_threshold: 0.10,
+            items: vec![TextItem {
+                text: "text".into(),
+                x,
+                y,
+                width: 100.0,
+                height: 12.0,
+                font: "F1".into(),
+                font_tag: String::new(),
+                legacy_symbol_rewrite: false,
+                font_size: 12.0,
+                page,
+                is_bold: false,
+                is_italic: false,
+                font_weight: None,
+                bold_source: None,
+                fixed_pitch: None,
+                fill_color: None,
+                stroke_color: None,
+                render_mode: None,
+                is_underline: false,
+                is_strikeout: false,
+                layout_strikeout: false,
+                rotation: 0.0,
+                advance_known: true,
+                item_type: ItemType::Text,
+                mcid: None,
+                baseline_shift: 0.0,
+            }],
+        };
+
+        // Col1 starts at Y=700, col2 starts at Y=685 (15pt offset — no Y-collision)
+        let col1: Vec<TextLine> = (0..20)
+            .map(|i| make_line(700.0 - i as f32 * 14.0, 50.0, 1))
+            .collect();
+        let col2: Vec<TextLine> = (0..20)
+            .map(|i| make_line(685.0 - i as f32 * 14.0, 350.0, 1))
+            .collect();
+
+        let cols = vec![
+            ColumnRegion {
+                x_min: 0.0,
+                x_max: 300.0,
+            },
+            ColumnRegion {
+                x_min: 300.0,
+                x_max: 600.0,
+            },
+        ];
+        assert!(is_newspaper_layout(&[col1, col2], &cols));
+    }
+
+    #[test]
+    fn test_tabular_layout_detection() {
+        // Sparse columns (<15 lines) → tabular, not newspaper
+        let make_line = |y: f32, x: f32, page: u32| TextLine {
+            y,
+            page,
+            adaptive_threshold: 0.10,
+            items: vec![TextItem {
+                text: "text".into(),
+                x,
+                y,
+                width: 100.0,
+                height: 12.0,
+                font: "F1".into(),
+                font_tag: String::new(),
+                legacy_symbol_rewrite: false,
+                font_size: 12.0,
+                page,
+                is_bold: false,
+                is_italic: false,
+                font_weight: None,
+                bold_source: None,
+                fixed_pitch: None,
+                fill_color: None,
+                stroke_color: None,
+                render_mode: None,
+                is_underline: false,
+                is_strikeout: false,
+                layout_strikeout: false,
+                rotation: 0.0,
+                advance_known: true,
+                item_type: ItemType::Text,
+                mcid: None,
+                baseline_shift: 0.0,
+            }],
+        };
+
+        let col1: Vec<TextLine> = (0..5)
+            .map(|i| make_line(700.0 - i as f32 * 14.0, 50.0, 1))
+            .collect();
+        let col2: Vec<TextLine> = (0..5)
+            .map(|i| make_line(700.0 - i as f32 * 14.0, 350.0, 1))
+            .collect();
+
+        let cols = vec![
+            ColumnRegion {
+                x_min: 0.0,
+                x_max: 300.0,
+            },
+            ColumnRegion {
+                x_min: 300.0,
+                x_max: 600.0,
+            },
+        ];
+        assert!(!is_newspaper_layout(&[col1, col2], &cols));
     }
 
     fn make_item_fs(text: &str, x: f32, y: f32, width: f32, font_size: f32) -> TextItem {
@@ -3015,6 +5025,98 @@ mod tests {
         let merged = merge_text_items(vec![stamp, body_after_upright_stamp]);
         assert_eq!(merged.len(), 1);
         assert_eq!(merged[0].text, "arXiv:2301.00001 Body text");
+    }
+
+    #[test]
+    fn link_annotations_turn_with_a_rotated_page() {
+        use crate::tounicode::FontCMaps;
+        use lopdf::{dictionary, Object, Stream};
+
+        // Two 90° runs make the page rotated; the link annotation covering
+        // the first one (page box x 188..200, y 100..140) must land in the
+        // same turned frame as the text: x = old y, y = -(old right edge).
+        let mut doc = lopdf::Document::new();
+        let widths: Vec<Object> = (0..=255).map(|_| 600.into()).collect();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "FirstChar" => 0,
+            "LastChar" => 255,
+            "Widths" => Object::Array(widths),
+        });
+        let content_id = doc.add_object(Object::Stream(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf 0 1 -1 0 200 100 Tm (HELLO) Tj ET
+BT /F1 12 Tf 0 1 -1 0 240 100 Tm (WORLD) Tj ET"
+                .to_vec(),
+        )));
+        let link_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Link",
+            "Rect" => vec![188.into(), 100.into(), 200.into(), 140.into()],
+            "A" => dictionary! {
+                "S" => "URI",
+                "URI" => Object::string_literal("https://example.com/"),
+            },
+        });
+        // An AcroForm text field drawn over the second run (page box
+        // x 228..240, y 100..150) must turn the same way.
+        let widget_id = doc.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => Object::string_literal("field"),
+            "V" => Object::string_literal("value"),
+            "Rect" => vec![228.into(), 100.into(), 240.into(), 150.into()],
+        });
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Contents" => Object::Reference(content_id),
+            "Annots" => vec![Object::Reference(link_id), Object::Reference(widget_id)],
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => Object::Reference(font_id) },
+            },
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        let pages_id = doc.add_object(dictionary! {
+            "Type" => "Pages",
+            "Count" => Object::Integer(1),
+            "Kids" => vec![Object::Reference(page_id)],
+        });
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+            "AcroForm" => dictionary! {
+                "Fields" => vec![Object::Reference(widget_id)],
+            },
+        });
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+
+        let font_cmaps = FontCMaps::from_doc(&doc);
+        let ((items, _, _), _, _, page_rotations, _) =
+            extract_positioned_text_from_doc(&doc, &font_cmaps, None).unwrap();
+        assert_eq!(page_rotations.get(&1), Some(&geometry::PageRotation::Ccw));
+        let field = items
+            .iter()
+            .find(|i| matches!(i.item_type, ItemType::FormField))
+            .expect("form field item");
+        assert_eq!(
+            (field.x, field.y, field.width, field.height),
+            (100.0, -240.0, 50.0, 12.0)
+        );
+        let hello = items.iter().find(|i| i.text == "HELLO").unwrap();
+        assert_eq!(hello.rotation, 0.0);
+        assert!((hello.x - 100.0).abs() < 0.01 && (hello.y + 200.0).abs() < 0.01);
+        let link = items
+            .iter()
+            .find(|i| matches!(i.item_type, ItemType::Link(_)))
+            .expect("link item");
+        assert_eq!(
+            (link.x, link.y, link.width, link.height),
+            (100.0, -200.0, 40.0, 12.0)
+        );
+        assert_eq!(link.rotation, 0.0);
     }
 
     #[test]
