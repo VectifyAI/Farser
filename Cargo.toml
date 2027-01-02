@@ -85,7 +85,7 @@ ocr-oar = ["model-cache", "dep:image", "dep:oar-ocr", "dep:ort"]
 render-pdfium = ["vision", "dep:firecrawl-pdfium"]
 # Selective OCR: PDFium rendering and PP-OCRv6 through ONNX Runtime. Opt-in, so
 # the default build has no inference or HTTP/TLS dependencies.
-# About 15% faster parsing. For binaries.
+# About 25% faster parsing. For binaries.
 mimalloc = ["dep:mimalloc"]
 ocr = ["render-pdfium", "ocr-oar", "model-download"]
 

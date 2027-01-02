@@ -22,15 +22,15 @@ Farser therefore optimizes for:
 - **High word recall**: recover as much searchable text as possible, including text in tables, headers and footers.
 - **High extraction speed**: use native PDF text whenever possible, and no layout model.
 - **Search-friendly reading order**: preserve words and phrases across complex layouts and multiple columns, without reconstructing the document's visual structure.
-- **Headings that can be relied on**: found from the whole document's typography, not guessed line by line, and not taken from the PDF's bookmarks.
+- **Headings from the page itself**: found by comparing type across the whole document, without a model and without the PDF's bookmarks.
 - **Selective OCR**: detect missing or unreliable native text and apply OCR only where needed.
 
 ## How to Use It
 
 Farser is the first step of a parse, search, then read pipeline:
 
-1. **Parse**: Farser extracts every page's text, OCR'ing only the pages that need it.
-2. **Find**: locate the pages relevant to a query and its context, with BM25, embeddings, an LLM, or a decision model over the page text.
+1. **Parse**: Farser extracts every page's text and the document's headings, OCR'ing only the pages that need it.
+2. **Find**: locate the pages relevant to a query and its context, with BM25, embeddings, an LLM, or a decision model over the page text, or give an LLM the headings with their page numbers and let it choose.
 3. **Read**: render the relevant pages as images and give them to a multimodal LLM, which reads tables, charts, equations and layout from the page itself rather than from the parsed text.
 
 ## Benchmark
@@ -130,7 +130,7 @@ for heading in &doc.headings {
 
 ### Markdown
 
-The title is `#` and every other heading `##`: headings are listed without levels. A page whose text is missing or garbled has `needs_ocr` set; with OCR on, it is read from its image, and its own text is kept where it is the better of the two. Tables are drawn from rules, cell backgrounds and alignment, and can be wrong where a page is unusual; for figures that matter, read the page itself.
+The title is `#` and every other heading `##`: headings are listed without levels. A page whose text is missing or garbled has `needs_ocr` set, and so has a scan whose only visible text is a stamp or a header printed over it; with OCR on, it is read from its image, and its own text is kept where it is the better of the two. Tables are drawn from rules, cell backgrounds and alignment, and can be wrong where a page is unusual; for figures that matter, read the page itself.
 
 ## Development
 
